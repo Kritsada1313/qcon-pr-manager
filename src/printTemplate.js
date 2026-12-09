@@ -4,10 +4,16 @@ function chk(cond) {
   return `<span class="a4-check">${cond ? '✓' : '&nbsp;'}</span>`;
 }
 
-export function renderPrintSheetHTML(pr, masterData = []) {
+export function renderPrintSheetHTML(pr, masterData = [], options = {}) {
   if (!pr) {
     return `<div class="text-center py-16 text-slate-400">กรุณาเลือกใบ PR เพื่อดูตัวอย่างเอกสาร</div>`;
   }
+
+  const {
+    signedUrls = {},
+    includePhotos = true,
+    photoCols = 2
+  } = options;
 
   const purchGroups = masterData.filter((m) => m.data_type === 'purch_group');
   const pgList = purchGroups.length
@@ -55,6 +61,65 @@ export function renderPrintSheetHTML(pr, masterData = []) {
   const pg = (pr.purch_group || '').trim();
   const areaText = [pr.plant, pr.area].filter(Boolean).join(' / ');
 
+  const photos = (pr.pr_attachments || []).filter((a) => a.attachment_type === 'photo');
+  const colClass = Number(photoCols) === 3 ? 'grid-cols-3' : 'grid-cols-2';
+  const frameClass = Number(photoCols) === 3 ? 'cols-3' : 'cols-2';
+
+  const photoSectionHtml = includePhotos && photos.length > 0
+    ? `
+      <div class="a4-photo-sheet">
+        <!-- Photo Appendix Header -->
+        <div class="flex items-start justify-between border-b-2 border-slate-900 pb-1.5 mb-2">
+          <div class="text-[10px] text-slate-700 w-40">
+            <div>เอกสารแนบ (ภาพประกอบ)</div>
+            <div class="font-bold text-slate-900 text-[11px] mt-0.5">PR No: ${esc(pr.pr_no)}</div>
+            ${pr.po_no ? `<div class="text-[10px] text-slate-700">PO No: ${esc(pr.po_no)}</div>` : ''}
+          </div>
+          <div class="text-center flex-1">
+            <div class="text-[16px] font-bold tracking-wide leading-tight">ภาพประกอบใบเสนอซื้อ / ใบเสนอจ้าง</div>
+            <div class="text-[10px] text-slate-600">SUPPORTING PHOTOS &amp; SITE REFERENCE</div>
+          </div>
+          <div class="text-right w-44 text-[10.5px]">
+            <div><span class="font-bold">วันที่ :</span> ${formatThaiDate(pr.pr_date)}</div>
+            <div><span class="font-bold">จำนวนรูป :</span> ${photos.length} รูป</div>
+          </div>
+        </div>
+
+        <!-- Reference Info Bar -->
+        <table class="a4-table mb-3 text-[10.5px]">
+          <tr class="bg-slate-50">
+            <td class="w-1/3"><span class="font-bold">โรงงาน / พื้นที่ :</span> ${esc(areaText || '-')}</td>
+            <td class="w-1/3"><span class="font-bold">เครื่องจักร/ทรัพย์สิน :</span> ${esc(pr.asset_name || '-')}</td>
+            <td class="w-1/3"><span class="font-bold">Job No. :</span> ${esc(pr.job_no || '-')}</td>
+          </tr>
+          <tr>
+            <td colspan="3"><span class="font-bold">วัตถุประสงค์ :</span> ${esc(pr.objective || '-')}</td>
+          </tr>
+        </table>
+
+        <!-- Photos Grid -->
+        <div class="grid ${colClass} gap-3">
+          ${photos.map((ph, idx) => {
+            const imgUrl = ph._previewUrl || (ph.storage_path ? signedUrls[ph.storage_path] : '') || '';
+            const captionText = (ph.caption || '').trim() || ph.file_name || `ภาพประกอบ ${idx + 1}`;
+            return `
+              <div class="a4-photo-card">
+                <div class="a4-photo-frame ${frameClass}">
+                  ${imgUrl
+                    ? `<img src="${esc(imgUrl)}" alt="${esc(captionText)}" />`
+                    : `<div class="text-slate-400 text-[10px]">⏳ กำลังโหลดรูปภาพ...</div>`}
+                </div>
+                <div class="border-t border-slate-900 px-2 py-1.5 text-[10px] bg-slate-50">
+                  <span class="font-bold">รูปที่ ${idx + 1} :</span> ${esc(captionText)}
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `
+    : '';
+
   return `
     <div class="a4-sheet ${isMultiPage ? 'a4-multipage' : ''}">
       <!-- Header -->
@@ -62,6 +127,7 @@ export function renderPrintSheetHTML(pr, masterData = []) {
         <div class="text-[10px] text-slate-700 w-40">
           <div>Rev.1 (2/05/66)</div>
           <div class="font-bold text-slate-900 text-[11px] mt-0.5">PR No: ${esc(pr.pr_no)}</div>
+          ${pr.po_no ? `<div class="text-[10px] font-semibold text-slate-700">PO No: ${esc(pr.po_no)}</div>` : ''}
         </div>
         <div class="text-center flex-1">
           <div class="text-[19px] font-bold tracking-wide leading-tight">ใบเสนอซื้อ / ใบเสนอจ้าง</div>
@@ -199,11 +265,12 @@ export function renderPrintSheetHTML(pr, masterData = []) {
             </div>
           </td>
           <td class="w-[52%] align-top p-2">
-            <div class="font-bold mb-1">หมายเหตุ :</div>
+            <div class="font-bold mb-1">หมายเหตุ : ${photos.length > 0 && includePhotos ? `<span class="font-normal text-[9.5px] text-slate-600">(มีภาพประกอบแนบท้าย ${photos.length} รูป)</span>` : ''}</div>
             <div class="whitespace-pre-line text-[10px] min-h-[72px]">${esc(pr.remarks || '-')}</div>
           </td>
         </tr>
       </table>
     </div>
+    ${photoSectionHtml}
   `;
 }

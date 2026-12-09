@@ -1,12 +1,13 @@
 -- ============================================================================
 -- Q-CON PR Manager — Supabase Database & Storage Setup (01_schema.sql)
--- รันไฟล์นี้ครั้งเดียวใน Supabase -> SQL Editor
+-- รันไฟล์นี้ครั้งเดียวใน Supabase -> SQL Editor (สำหรับสร้างฐานข้อมูลใหม่)
 -- ============================================================================
 
 -- 1. ตารางข้อมูลหลักใบ PR
 create table if not exists public.purchase_requests (
   id uuid primary key default gen_random_uuid(),
   pr_no text unique not null,
+  po_no text,
   pr_date date not null default current_date,
   required_date date,
   department text,
@@ -50,12 +51,13 @@ create table if not exists public.pr_items (
   line_total numeric(14,2) generated always as (unit_price * quantity) stored
 );
 
--- 3. ตารางไฟล์แนบใบเสนอราคา (เก็บเฉพาะ Path / Link ไม่เก็บไฟล์ลง DB)
+-- 3. ตารางไฟล์แนบใบเสนอราคา และ ภาพประกอบ (file / link / photo)
 create table if not exists public.pr_attachments (
   id uuid primary key default gen_random_uuid(),
   pr_id uuid not null references public.purchase_requests(id) on delete cascade,
-  attachment_type text not null check (attachment_type in ('file', 'link')),
+  attachment_type text not null check (attachment_type in ('file', 'link', 'photo')),
   file_name text not null,
+  caption text,
   storage_path text,
   external_url text,
   mime_type text,
@@ -95,6 +97,7 @@ before update on public.purchase_requests
 for each row execute function public.set_updated_at();
 
 -- 6. Indexes สำหรับหน้า Dashboard และตัวกรองประวัติ
+create index if not exists idx_pr_po_no on public.purchase_requests(po_no);
 create index if not exists idx_pr_cost_center on public.purchase_requests(cost_center);
 create index if not exists idx_pr_io_no on public.purchase_requests(io_no);
 create index if not exists idx_pr_requester on public.purchase_requests(requester);
@@ -105,7 +108,19 @@ create index if not exists idx_pr_items_pr_id on public.pr_items(pr_id);
 create index if not exists idx_pr_attachments_pr_id on public.pr_attachments(pr_id);
 create index if not exists idx_master_data_type on public.master_data(data_type, is_active);
 
--- 7. Row Level Security (บังคับล็อกอินผ่าน Supabase Auth ก่อนใช้งาน)
+-- 7. มอบสิทธิ์ระดับ Schema และตารางให้กลุ่มผู้ใช้ที่ล็อกอิน (authenticated)
+grant usage on schema public to anon, authenticated;
+grant select, insert, update, delete on table
+  public.purchase_requests,
+  public.pr_items,
+  public.pr_attachments,
+  public.master_data
+to authenticated;
+grant usage, select on all sequences in schema public to authenticated;
+alter default privileges in schema public
+  grant select, insert, update, delete on tables to authenticated;
+
+-- 8. Row Level Security (บังคับล็อกอินผ่าน Supabase Auth ก่อนใช้งาน)
 alter table public.purchase_requests enable row level security;
 alter table public.pr_items enable row level security;
 alter table public.pr_attachments enable row level security;
@@ -127,7 +142,7 @@ drop policy if exists "Authenticated full access master_data" on public.master_d
 create policy "Authenticated full access master_data" on public.master_data
   for all to authenticated using (true) with check (true);
 
--- 8. Private Storage Bucket สำหรับเก็บไฟล์ใบเสนอราคา (จำกัด 5MB/ไฟล์)
+-- 9. Private Storage Bucket สำหรับเก็บใบเสนอราคาและภาพประกอบ (จำกัด 5MB/ไฟล์)
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values (
   'pr-quotations',
@@ -147,33 +162,28 @@ create policy "Authenticated access quotations" on storage.objects
   using (bucket_id = 'pr-quotations')
   with check (bucket_id = 'pr-quotations');
 
--- 9. Seed ข้อมูล Master Data ตั้งต้นตามฟอร์มมาตรฐาน Rev.1 (2/05/66)
+-- 10. Seed ข้อมูล Master Data ตั้งต้นตามฟอร์มมาตรฐาน Rev.1 (2/05/66)
 insert into public.master_data (data_type, code, label, meta, sort_order) values
-  -- ผู้เสนอซื้อ (ปรับแก้/เพิ่มรายชื่อทีมได้ในหน้า Settings)
   ('requester', 'กฤษฎา', 'กฤษฎา', '{}', 1),
   ('requester', 'วิศวกรซ่อมบำรุง', 'วิศวกรซ่อมบำรุง', '{}', 2),
   ('requester', 'หัวหน้าแผนกซ่อมเครื่องกล', 'หัวหน้าแผนกซ่อมเครื่องกล', '{}', 3),
 
-  -- Purch Group ตามแบบฟอร์ม
   ('purch_group', '6A2', '6A2 - ชนานันท์ (ต่าย)', '{"name":"ชนานันท์ (ต่าย)"}', 1),
   ('purch_group', '6A3', '6A3 - อังคนา (อัง)', '{"name":"อังคนา (อัง)"}', 2),
   ('purch_group', '6A4', '6A4 - พัชรี (หมวย)', '{"name":"พัชรี (หมวย)"}', 3),
   ('purch_group', '6A5', '6A5 - พิชชาภา (นุ้ย)', '{"name":"พิชชาภา (นุ้ย)"}', 4),
   ('purch_group', '6A7', '6A7 - สุภาวดี (น้ำ)', '{"name":"สุภาวดี (น้ำ)"}', 5),
 
-  -- โรงงาน พร้อม Default Cost Center สำหรับปุ่มสลับโรงงานด่วนตอน Duplicate
   ('plant', 'Q-CON 1', 'Q-CON 1', '{"default_cost_center":"1691-10001"}', 1),
   ('plant', 'Q-CON 2', 'Q-CON 2', '{"default_cost_center":"1691-10002"}', 2),
   ('plant', 'Q-CON 3', 'Q-CON 3', '{"default_cost_center":"1691-10003"}', 3),
   ('plant', 'RLC', 'RLC', '{"default_cost_center":"1691-01001"}', 4),
 
-  -- Cost Center
   ('cost_center', '1691-10001', '1691-10001 (Q-CON 1)', '{}', 1),
   ('cost_center', '1691-10002', '1691-10002 (Q-CON 2)', '{}', 2),
   ('cost_center', '1691-10003', '1691-10003 (Q-CON 3)', '{}', 3),
   ('cost_center', '1691-01001', '1691-01001 (ส่วนกลาง / Safety)', '{}', 4),
 
-  -- I/O No. ตั้งต้นจากประวัติ
   ('io_no', '16905R0691R4', '16905R0691R4 (Q-CON 1 / Area 04)', '{}', 1),
   ('io_no', '16905R0692R1', '16905R0692R1 (Q-CON 2 / Area 01)', '{}', 2),
   ('io_no', '16905R0692R5', '16905R0692R5 (Q-CON 2 / Area 05)', '{}', 3),
@@ -181,10 +191,8 @@ insert into public.master_data (data_type, code, label, meta, sort_order) values
   ('io_no', '16905R0693R5', '16905R0693R5 (Q-CON 3 / Area 05)', '{}', 5),
   ('io_no', '16905R0693R7', '16905R0693R7 (Q-CON 3 / Area 07)', '{}', 6),
 
-  -- GL Account No.
   ('gl_account', '521999', '521999 (อะไหล่ / ซ่อมบำรุงทั่วไป)', '{}', 1),
 
-  -- หน่วยงาน (Departments) ตามแบบฟอร์ม
   ('department', 'ผลิต Q-CON', 'ผลิต Q-CON', '{}', 1),
   ('department', 'ผลิต RLC', 'ผลิต RLC', '{}', 2),
   ('department', 'ซ่อมเครื่องกล', 'ซ่อมเครื่องกล', '{}', 3),
@@ -194,7 +202,6 @@ insert into public.master_data (data_type, code, label, meta, sort_order) values
   ('department', 'PM เครื่องกล', 'PM เครื่องกล', '{}', 7),
   ('department', 'PM ไฟฟ้า', 'PM ไฟฟ้า', '{}', 8),
 
-  -- ประเภทการซื้อ/จ้าง (Categories) ตามแบบฟอร์ม
   ('category', 'วัตถุดิบ', 'วัตถุดิบ', '{}', 1),
   ('category', 'วัสดุการผลิต', 'วัสดุการผลิต', '{}', 2),
   ('category', 'บรรจุภัณฑ์', 'บรรจุภัณฑ์', '{}', 3),
@@ -208,7 +215,6 @@ insert into public.master_data (data_type, code, label, meta, sort_order) values
   ('category', 'สินค้าต่างประเทศ', 'สินค้าต่างประเทศ', '{}', 11),
   ('category', 'สิ้นเปลืองโรงงาน / วัสดุทั่วไป', 'สิ้นเปลืองโรงงาน / วัสดุทั่วไป', '{}', 12),
 
-  -- หน่วยนับ (Units)
   ('unit', 'JOB', 'JOB', '{}', 1),
   ('unit', 'EA', 'EA', '{}', 2),
   ('unit', 'ROLL', 'ROLL', '{}', 3),

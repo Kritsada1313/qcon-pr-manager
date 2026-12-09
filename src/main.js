@@ -4,7 +4,9 @@ import {
   supabase,
   isSupabaseConfigured,
   uploadQuotationFile,
+  uploadPhotoFile,
   getSignedQuotationUrl,
+  getSignedUrlsBatch,
   deleteQuotationFile,
   parseQuotationWithAI
 } from './supabase.js';
@@ -51,6 +53,10 @@ const state = {
   masterData: [],
   charts: {},
 
+  // Cache Signed URLs for supporting photos
+  signedUrlCache: {},
+  photosLoading: false,
+
   // Dashboard filters
   dashFilter: {
     requester: 'all',
@@ -60,7 +66,7 @@ const state = {
     forecastMode: 'month' // month | week
   },
 
-  // History filters
+  // History filters & inline PO/Final Cost editing
   histFilter: {
     search: '',
     requester: 'all',
@@ -68,6 +74,7 @@ const state = {
     costCenter: 'all',
     status: 'all'
   },
+  inlinePoEditId: null,
 
   // Form state
   form: null,
@@ -79,6 +86,10 @@ const state = {
 
   // Print tab
   printPrId: null,
+  printOptions: {
+    includePhotos: true,
+    photoCols: 2
+  },
 
   // Settings tab
   settingsType: 'requester',
@@ -90,7 +101,49 @@ const state = {
 };
 
 // ============================================================================
-// Toast & Loading Helpers
+// Cost & Attachment Helpers
+// ============================================================================
+function hasActualCost(pr) {
+  return pr && pr.actual_cost !== null && pr.actual_cost !== undefined && pr.actual_cost !== '';
+}
+
+function getActualCost(pr) {
+  return hasActualCost(pr) ? (Number(pr.actual_cost) || 0) : 0;
+}
+
+function getEffectiveCost(pr) {
+  return hasActualCost(pr) ? (Number(pr.actual_cost) || 0) : (Number(pr?.estimated_total) || 0);
+}
+
+function getPrPhotos(pr) {
+  return (pr?.pr_attachments || []).filter((a) => a.attachment_type === 'photo');
+}
+
+function getPrQuotations(pr) {
+  return (pr?.pr_attachments || []).filter((a) => a.attachment_type !== 'photo');
+}
+
+async function ensurePhotoUrlsLoaded(photos = []) {
+  const missing = (photos || [])
+    .filter((p) => p && p.storage_path && !p._previewUrl && !state.signedUrlCache[p.storage_path])
+    .map((p) => p.storage_path);
+
+  if (missing.length === 0) return;
+
+  state.photosLoading = true;
+  try {
+    const map = await getSignedUrlsBatch(missing);
+    Object.assign(state.signedUrlCache, map);
+  } catch (err) {
+    console.error('Failed to load signed photo URLs:', err);
+  } finally {
+    state.photosLoading = false;
+    renderApp();
+  }
+}
+
+// ============================================================================
+// Toast & Form Factory Helpers
 // ============================================================================
 function showToast(message, type = 'info') {
   let container = document.getElementById('toast-container');
@@ -126,6 +179,7 @@ function createEmptyForm() {
   const defaultRequester = getMasterList('requester')[0]?.code || '';
   return {
     pr_no: generateNextPrNo(state.prs),
+    po_no: '',
     pr_date: todayISO(),
     required_date: addDaysISO(todayISO(), 14),
     department: 'ซ่อมเครื่องกล',
@@ -147,7 +201,8 @@ function createEmptyForm() {
     items: [
       { item_code: '', description: '', specification: '', part_no: '', unit: 'JOB', unit_price: 0, quantity: 1 }
     ],
-    attachments: []
+    attachments: [], // quotations: file / link
+    photos: []       // supporting photos: photo
   };
 }
 
@@ -180,7 +235,7 @@ async function loadAllData() {
       ...pr,
       pr_items: (pr.pr_items || []).sort((a, b) => (a.line_no || 0) - (b.line_no || 0)),
       pr_attachments: (pr.pr_attachments || []).sort(
-        (a, b) => new Date(b.created_at) - new Date(a.created_at)
+        (a, b) => new Date(a.created_at) - new Date(b.created_at)
       )
     }));
     state.masterData = mdRes.data || [];
@@ -197,6 +252,15 @@ async function loadAllData() {
   } finally {
     state.loading = false;
     renderApp();
+    // Preload photo URLs if currently viewing Print or Detail Modal
+    if (state.activeTab === 'print' && state.printPrId) {
+      const pr = state.prs.find((p) => p.id === state.printPrId);
+      if (pr) ensurePhotoUrlsLoaded(getPrPhotos(pr));
+    }
+    if (state.detailPrId) {
+      const pr = state.prs.find((p) => p.id === state.detailPrId);
+      if (pr) ensurePhotoUrlsLoaded(getPrPhotos(pr));
+    }
   }
 }
 
@@ -219,6 +283,7 @@ function renderConfigMissingScreen() {
           <div>VITE_SUPABASE_ANON_KEY=eyJhbGciOi...</div>
           <div class="text-violet-300 pt-1"># สำหรับระบบ AI อ่านใบเสนอราคา (ตั้งใน Vercel Env)</div>
           <div class="text-violet-300">GEMINI_API_KEY=AIzaSy...</div>
+          <div class="text-violet-300">GEMINI_MODEL=gemini-3.5-flash-lite</div>
         </div>
         <p class="text-xs text-slate-500">ดูขั้นตอนการตั้งค่าแบบละเอียดได้ในไฟล์ <span class="font-semibold text-slate-700">README.md</span> ภายในโปรเจกต์</p>
       </div>
@@ -269,7 +334,7 @@ function renderLoginScreen() {
 }
 
 // ============================================================================
-// Dashboard Rendering & Charts
+// Dashboard Rendering & Charts (Actual Cost calculated strictly from actual_cost!)
 // ============================================================================
 function getFilteredDashboardPrs() {
   const { requester, plant, status, period } = state.dashFilter;
@@ -297,14 +362,16 @@ function renderDashboardTab() {
   const list = getFilteredDashboardPrs();
   const totalEst = list.reduce((s, p) => s + (Number(p.estimated_total) || 0), 0);
   const openList = list.filter((p) => p.status === 'open');
-  const openEst = openList.reduce((s, p) => s + (Number(p.estimated_total) || 0), 0);
+  const openForecast = openList.reduce((s, p) => s + getEffectiveCost(p), 0);
   const overdueList = openList.filter(isOverdue);
-  const closedList = list.filter((p) => p.status === 'closed');
-  const closedEst = closedList.reduce((s, p) => s + (Number(p.estimated_total) || 0), 0);
-  const closedAct = closedList.reduce((s, p) => s + (Number(p.actual_cost ?? p.estimated_total) || 0), 0);
-  const variance = closedAct - closedEst;
 
-  // Unique requesters & plants across data + master
+  // ยอดจ่ายจริง / ราคาท้ายสุด: คำนวณจากราคาจ่ายจริง (actual_cost) เท่านั้น ไม่นำราคาตั้งต้นมาแทน
+  const actualRecordedList = list.filter(hasActualCost);
+  const totalActualPaid = actualRecordedList.reduce((s, p) => s + getActualCost(p), 0);
+  const totalEstOfRecorded = actualRecordedList.reduce((s, p) => s + (Number(p.estimated_total) || 0), 0);
+  const closedCount = list.filter((p) => p.status === 'closed').length;
+  const variance = totalActualPaid - totalEstOfRecorded;
+
   const requesters = Array.from(new Set([
     ...getMasterList('requester', false).map((m) => m.code),
     ...state.prs.map((p) => p.requester).filter(Boolean)
@@ -314,17 +381,16 @@ function renderDashboardTab() {
     ...state.prs.map((p) => p.plant).filter(Boolean)
   ]));
 
-  // Requester summary cards (from all PRs filtered by plant/status/period, ignoring requester filter so user can toggle)
   const reqMap = {};
   state.prs.forEach((p) => {
     const r = p.requester || 'ไม่ระบุผู้เปิด';
-    if (!reqMap[r]) reqMap[r] = { count: 0, open: 0, total: 0 };
+    if (!reqMap[r]) reqMap[r] = { count: 0, open: 0, est: 0, act: 0 };
     reqMap[r].count += 1;
     if (p.status === 'open') reqMap[r].open += 1;
-    reqMap[r].total += Number(p.estimated_total) || 0;
+    reqMap[r].est += Number(p.estimated_total) || 0;
+    reqMap[r].act += getActualCost(p);
   });
 
-  // Upcoming / Overdue sorted by required_date
   const upcoming = [...openList].sort((a, b) => (a.required_date || '9999').localeCompare(b.required_date || '9999'));
 
   return `
@@ -360,29 +426,29 @@ function renderDashboardTab() {
       <!-- KPI Cards -->
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div class="text-xs font-semibold text-slate-500">มูลค่า PR ทั้งหมด (ประมาณการ)</div>
+          <div class="text-xs font-semibold text-slate-500">มูลค่า PR ทั้งหมด (ราคาตั้งต้น)</div>
           <div class="text-2xl font-bold text-slate-900 mt-1">฿${formatMoneyShort(totalEst)}</div>
           <div class="text-xs text-slate-500 mt-1">จำนวน ${list.length} ใบ PR</div>
         </div>
         <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
           <div class="text-xs font-semibold text-amber-600">ค้างรับของ / กำลังดำเนินการ</div>
-          <div class="text-2xl font-bold text-amber-700 mt-1">฿${formatMoneyShort(openEst)}</div>
+          <div class="text-2xl font-bold text-amber-700 mt-1">฿${formatMoneyShort(openForecast)}</div>
           <div class="text-xs mt-1 flex items-center gap-2">
             <span class="text-slate-600">${openList.length} ใบ</span>
             ${overdueList.length > 0 ? `<span class="px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 font-semibold">เลยกำหนด ${overdueList.length} ใบ</span>` : `<span class="text-emerald-600">ยังไม่เลยกำหนด</span>`}
           </div>
         </div>
         <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div class="text-xs font-semibold text-emerald-600">ปิดงานแล้ว (ค่าใช้จ่ายจริง)</div>
-          <div class="text-2xl font-bold text-emerald-700 mt-1">฿${formatMoneyShort(closedAct)}</div>
-          <div class="text-xs text-slate-500 mt-1">${closedList.length} ใบ (ประมาณการ ฿${formatMoneyShort(closedEst)})</div>
+          <div class="text-xs font-semibold text-emerald-600">ยอดจ่ายจริง / ราคาท้ายสุด</div>
+          <div class="text-2xl font-bold text-emerald-700 mt-1">฿${formatMoneyShort(totalActualPaid)}</div>
+          <div class="text-xs text-slate-500 mt-1">ลงราคาท้ายสุด ${actualRecordedList.length} ใบ (ปิดงาน ${closedCount} ใบ)</div>
         </div>
         <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div class="text-xs font-semibold text-slate-500">ส่วนต่างงบประมาณ (จริง - ประมาณการ)</div>
+          <div class="text-xs font-semibold text-slate-500">ส่วนต่างงบ (ราคาท้ายสุด - ตั้งต้น)</div>
           <div class="text-2xl font-bold mt-1 ${variance > 0 ? 'text-rose-600' : variance < 0 ? 'text-emerald-600' : 'text-slate-700'}">
             ${variance > 0 ? '+' : ''}฿${formatMoneyShort(variance)}
           </div>
-          <div class="text-xs text-slate-500 mt-1">${variance < 0 ? 'ประหยัดกว่าประมาณการ' : variance > 0 ? 'สูงกว่าประมาณการ' : 'ตรงตามประมาณการ'}</div>
+          <div class="text-xs text-slate-500 mt-1">${actualRecordedList.length === 0 ? 'ยังไม่มีรายการลงราคาท้ายสุด' : variance < 0 ? 'ประหยัดกว่าราคาตั้งต้น' : variance > 0 ? 'สูงกว่าราคาตั้งต้น' : 'ตรงตามราคาตั้งต้น'}</div>
         </div>
       </div>
 
@@ -400,7 +466,7 @@ function renderDashboardTab() {
                 class="px-3.5 py-2 rounded-xl border text-left transition ${active ? 'bg-blue-600 text-white border-blue-600 shadow' : 'bg-slate-50 hover:bg-blue-50 border-slate-200 text-slate-800'}">
                 <div class="text-xs font-bold">${esc(name)}</div>
                 <div class="text-xs mt-0.5 ${active ? 'text-blue-100' : 'text-slate-500'}">
-                  ฿${formatMoneyShort(info.total)} • ${info.count} ใบ (ค้าง ${info.open})
+                  ตั้งต้น ฿${formatMoneyShort(info.est)} • จ่ายจริง ฿${formatMoneyShort(info.act)} (${info.count} ใบ)
                 </div>
               </button>`;
           }).join('')}
@@ -410,11 +476,17 @@ function renderDashboardTab() {
       <!-- Charts Grid -->
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <h3 class="text-sm font-bold text-slate-800 mb-3">ค่าใช้จ่ายแยกตาม Cost Center (ประมาณการ vs จ่ายจริง)</h3>
+          <div class="mb-3">
+            <h3 class="text-sm font-bold text-slate-800">ค่าใช้จ่ายแยกตาม Cost Center (ราคาตั้งต้น vs จ่ายจริง)</h3>
+            <p class="text-[11px] text-slate-500">แท่งสีเขียวคำนวณจากราคาท้ายสุด/จ่ายจริงที่บันทึกไว้เท่านั้น</p>
+          </div>
           <div class="h-72"><canvas id="chart-cost-center"></canvas></div>
         </div>
         <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <h3 class="text-sm font-bold text-slate-800 mb-3">ค่าใช้จ่ายแยกตาม I/O No. (Top 10)</h3>
+          <div class="mb-3">
+            <h3 class="text-sm font-bold text-slate-800">ค่าใช้จ่ายแยกตาม I/O No. — Top 10 (ราคาตั้งต้น vs จ่ายจริง)</h3>
+            <p class="text-[11px] text-slate-500">เปรียบเทียบราคาตั้งต้นกับราคาจ่ายจริงของแต่ละ I/O</p>
+          </div>
           <div class="h-72"><canvas id="chart-io"></canvas></div>
         </div>
       </div>
@@ -424,7 +496,7 @@ function renderDashboardTab() {
         <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div>
             <h3 class="text-sm font-bold text-slate-800">ประมาณการค่าใช้จ่ายตามวันที่คาดว่าจะได้รับของ (Cashflow Forecast)</h3>
-            <p class="text-xs text-slate-500">เปรียบเทียบยอดงานที่เปิดไว้รอรับของ vs ยอดที่ปิดงานจ่ายจริงแล้ว</p>
+            <p class="text-xs text-slate-500">งานค้างรับใช้ราคาท้ายสุด PO (ถ้าใส่แล้ว) หรือราคาตั้งต้น • งานปิดแล้วคำนวณจากราคาจ่ายจริงเท่านั้น</p>
           </div>
           <div class="inline-flex rounded-lg border border-slate-200 p-0.5 bg-slate-100 text-xs">
             <button data-forecast-mode="month" class="px-3 py-1 rounded-md font-semibold ${state.dashFilter.forecastMode === 'month' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-600'}">รายเดือน</button>
@@ -445,25 +517,29 @@ function renderDashboardTab() {
                 <thead class="bg-slate-50 text-slate-600 text-xs uppercase border-b">
                   <tr>
                     <th class="py-2.5 px-3">วันที่ต้องการ</th>
-                    <th class="py-2.5 px-3">เลขที่ PR</th>
+                    <th class="py-2.5 px-3">เลขที่ PR / PO</th>
                     <th class="py-2.5 px-3">โรงงาน / เครื่องจักร</th>
                     <th class="py-2.5 px-3">วัตถุประสงค์ / รายการหลัก</th>
                     <th class="py-2.5 px-3">Cost Center / I/O</th>
                     <th class="py-2.5 px-3">ผู้เปิด</th>
-                    <th class="py-2.5 px-3 text-right">งบประมาณการ</th>
+                    <th class="py-2.5 px-3 text-right">ราคาตั้งต้น / ท้ายสุด</th>
                     <th class="py-2.5 px-3 text-center">จัดการ</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
                   ${upcoming.slice(0, 15).map((pr) => {
                     const late = isOverdue(pr);
+                    const hasAct = hasActualCost(pr);
                     return `
                       <tr class="hover:bg-blue-50/50 cursor-pointer" data-open-detail="${pr.id}">
                         <td class="py-2.5 px-3 whitespace-nowrap">
                           <span class="font-semibold ${late ? 'text-rose-600' : 'text-slate-700'}">${formatThaiDate(pr.required_date)}</span>
                           ${late ? `<span class="ml-1 px-1.5 py-0.5 text-[10px] rounded bg-rose-100 text-rose-700 font-bold">เลยกำหนด</span>` : ''}
                         </td>
-                        <td class="py-2.5 px-3 font-semibold text-blue-700 whitespace-nowrap">${esc(pr.pr_no)}</td>
+                        <td class="py-2.5 px-3 whitespace-nowrap">
+                          <div class="font-semibold text-blue-700">${esc(pr.pr_no)}</div>
+                          ${pr.po_no ? `<div class="text-[11px] font-mono text-indigo-600">PO: ${esc(pr.po_no)}</div>` : ''}
+                        </td>
                         <td class="py-2.5 px-3">
                           <div class="font-medium text-slate-800">${esc(pr.plant || '-')}</div>
                           <div class="text-xs text-slate-500">${esc(pr.asset_name || '-')}</div>
@@ -474,7 +550,10 @@ function renderDashboardTab() {
                           <div class="font-mono text-slate-400">${esc(pr.io_no || '-')}</div>
                         </td>
                         <td class="py-2.5 px-3 text-xs">${esc(pr.requester || '-')}</td>
-                        <td class="py-2.5 px-3 text-right font-bold text-slate-900">฿${formatMoney(pr.estimated_total)}</td>
+                        <td class="py-2.5 px-3 text-right whitespace-nowrap">
+                          <div class="font-mono font-bold text-slate-900">฿${formatMoney(pr.estimated_total)}</div>
+                          ${hasAct ? `<div class="text-[11px] font-mono font-semibold text-emerald-700">ท้ายสุด ฿${formatMoney(pr.actual_cost)}</div>` : ''}
+                        </td>
                         <td class="py-2.5 px-3 text-center whitespace-nowrap" onclick="event.stopPropagation()">
                           <button data-open-close="${pr.id}" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">ปิดงาน</button>
                         </td>
@@ -495,17 +574,18 @@ function mountDashboardCharts() {
 
   const list = getFilteredDashboardPrs();
 
-  // 1. Cost Center Chart
+  // 1. Cost Center Chart (ราคาตั้งต้น vs จ่ายจริง/ราคาท้ายสุด)
   const ccMap = {};
   list.forEach((p) => {
     const key = p.cost_center || 'ไม่ระบุ CC';
     if (!ccMap[key]) ccMap[key] = { est: 0, act: 0 };
     ccMap[key].est += Number(p.estimated_total) || 0;
-    if (p.status === 'closed') {
-      ccMap[key].act += Number(p.actual_cost ?? p.estimated_total) || 0;
+    // คำนวณยอดจ่ายจริงจาก actual_cost เท่านั้น (ไม่ใช้ estimated_total แทน)
+    if (hasActualCost(p)) {
+      ccMap[key].act += getActualCost(p);
     }
   });
-  const ccSorted = Object.entries(ccMap).sort((a, b) => b[1].est - a[1].est);
+  const ccSorted = Object.entries(ccMap).sort((a, b) => Math.max(b[1].est, b[1].act) - Math.max(a[1].est, a[1].act));
   const ccCanvas = document.getElementById('chart-cost-center');
   if (ccCanvas) {
     state.charts.cc = new Chart(ccCanvas, {
@@ -513,8 +593,8 @@ function mountDashboardCharts() {
       data: {
         labels: ccSorted.map(([k]) => k),
         datasets: [
-          { label: 'งบประมาณการ (บาท)', data: ccSorted.map(([, v]) => v.est), backgroundColor: '#3b82f6', borderRadius: 6 },
-          { label: 'จ่ายจริงแล้ว (บาท)', data: ccSorted.map(([, v]) => v.act), backgroundColor: '#10b981', borderRadius: 6 }
+          { label: 'ราคาตั้งต้น / ประมาณการ (บาท)', data: ccSorted.map(([, v]) => v.est), backgroundColor: '#3b82f6', borderRadius: 6 },
+          { label: 'จ่ายจริง / ราคาท้ายสุด (บาท)', data: ccSorted.map(([, v]) => v.act), backgroundColor: '#10b981', borderRadius: 6 }
         ]
       },
       options: {
@@ -526,13 +606,19 @@ function mountDashboardCharts() {
     });
   }
 
-  // 2. I/O Chart
+  // 2. I/O Chart (ราคาตั้งต้น vs จ่ายจริง/ราคาท้ายสุด)
   const ioMap = {};
   list.forEach((p) => {
     const key = p.io_no || 'ไม่มี I/O (GL)';
-    ioMap[key] = (ioMap[key] || 0) + (Number(p.estimated_total) || 0);
+    if (!ioMap[key]) ioMap[key] = { est: 0, act: 0 };
+    ioMap[key].est += Number(p.estimated_total) || 0;
+    if (hasActualCost(p)) {
+      ioMap[key].act += getActualCost(p);
+    }
   });
-  const ioSorted = Object.entries(ioMap).sort((a, b) => b[1] - a[1]).slice(0, 10);
+  const ioSorted = Object.entries(ioMap)
+    .sort((a, b) => Math.max(b[1].est, b[1].act) - Math.max(a[1].est, a[1].act))
+    .slice(0, 10);
   const ioCanvas = document.getElementById('chart-io');
   if (ioCanvas) {
     state.charts.io = new Chart(ioCanvas, {
@@ -540,31 +626,35 @@ function mountDashboardCharts() {
       data: {
         labels: ioSorted.map(([k]) => k),
         datasets: [
-          { label: 'มูลค่า PR (บาท)', data: ioSorted.map(([, v]) => v), backgroundColor: '#6366f1', borderRadius: 6 }
+          { label: 'ราคาตั้งต้น (บาท)', data: ioSorted.map(([, v]) => v.est), backgroundColor: '#6366f1', borderRadius: 6 },
+          { label: 'จ่ายจริง / ราคาท้ายสุด (บาท)', data: ioSorted.map(([, v]) => v.act), backgroundColor: '#10b981', borderRadius: 6 }
         ]
       },
       options: {
         indexAxis: 'y',
         responsive: true,
         maintainAspectRatio: false,
-        plugins: { legend: { display: false } },
+        plugins: { legend: { position: 'bottom' } },
         scales: { x: { beginAtZero: true } }
       }
     });
   }
 
-  // 3. Forecast Chart
+  // 3. Forecast Chart (Closed uses actual_cost strictly; Open uses final PO cost if known else initial PR estimate)
   const fcMap = {};
   const mode = state.dashFilter.forecastMode;
   list.forEach((p) => {
-    const refDate = p.status === 'closed' ? (p.actual_receive_date || p.required_date || p.pr_date) : (p.required_date || p.pr_date);
+    const refDate = p.status === 'closed'
+      ? (p.actual_receive_date || p.required_date || p.pr_date)
+      : (p.required_date || p.pr_date);
     if (!refDate) return;
     const key = mode === 'month' ? refDate.slice(0, 7) : getWeekKey(refDate);
     if (!fcMap[key]) fcMap[key] = { open: 0, closed: 0 };
     if (p.status === 'closed') {
-      fcMap[key].closed += Number(p.actual_cost ?? p.estimated_total) || 0;
+      // คำนวณยอดปิดงานจ่ายจริงจาก actual_cost เท่านั้น
+      fcMap[key].closed += getActualCost(p);
     } else if (p.status === 'open') {
-      fcMap[key].open += Number(p.estimated_total) || 0;
+      fcMap[key].open += getEffectiveCost(p);
     }
   });
   const fcSorted = Object.entries(fcMap).sort((a, b) => a[0].localeCompare(b[0]));
@@ -575,8 +665,8 @@ function mountDashboardCharts() {
       data: {
         labels: fcSorted.map(([k]) => (mode === 'month' ? formatThaiMonth(k) : `สัปดาห์ ${formatThaiDate(k)}`)),
         datasets: [
-          { label: 'ประมาณการรอรับของ (Open)', data: fcSorted.map(([, v]) => v.open), backgroundColor: '#f59e0b', borderRadius: 6 },
-          { label: 'ปิดงานจ่ายจริงแล้ว (Closed)', data: fcSorted.map(([, v]) => v.closed), backgroundColor: '#10b981', borderRadius: 6 }
+          { label: 'รอรับของ (ราคาท้ายสุด/ตั้งต้น)', data: fcSorted.map(([, v]) => v.open), backgroundColor: '#f59e0b', borderRadius: 6 },
+          { label: 'ปิดงานจ่ายจริงแล้ว (ราคาจ่ายจริง)', data: fcSorted.map(([, v]) => v.closed), backgroundColor: '#10b981', borderRadius: 6 }
         ]
       },
       options: {
@@ -590,7 +680,7 @@ function mountDashboardCharts() {
 }
 
 // ============================================================================
-// Form Tab (Create / Edit / Duplicate + AI Quotation OCR)
+// Form Tab (Create / Edit / Duplicate + AI Quotation OCR + Supporting Photos)
 // ============================================================================
 function renderFormTab() {
   const f = state.form || createEmptyForm();
@@ -610,6 +700,7 @@ function renderFormTab() {
   );
 
   const dupCls = state.isDuplicateMode ? 'dup-highlight' : '';
+  const photos = f.photos || [];
 
   return `
     <div class="space-y-5 max-w-6xl mx-auto">
@@ -619,7 +710,7 @@ function renderFormTab() {
           <h2 class="text-lg font-bold text-slate-900">
             ${state.editingId ? `แก้ไขใบ PR: ${esc(f.pr_no)}` : state.isDuplicateMode ? 'คัดลอกเปิดใบ PR ใหม่ (Duplicate Mode)' : 'เปิดใบเสนอซื้อ / ใบเสนอจ้างใหม่ (Rev.1 2/05/66)'}
           </h2>
-          <p class="text-xs text-slate-500">กรอกข้อมูลหรือโยนไฟล์ใบเสนอราคาให้ AI อ่านลงช่องให้อัตโนมัติ</p>
+          <p class="text-xs text-slate-500">กรอกข้อมูลหรือโยนไฟล์ใบเสนอราคาให้ AI อ่านลงช่องให้อัตโนมัติ พร้อมแนบภาพประกอบสำหรับหน้าพิมพ์ A4</p>
         </div>
         <div class="flex items-center gap-2">
           <button type="button" id="btn-reset-form" class="px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700">
@@ -634,7 +725,7 @@ function renderFormTab() {
       ${state.isDuplicateMode ? `
         <div class="bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
-            <div class="text-sm font-bold text-amber-900">โหมดคัดลอกงานซ้ำ (Duplicate) — ระบบรันเลข PR ใหม่และล้างไฟล์ใบเสนอราคาเดิมให้แล้ว</div>
+            <div class="text-sm font-bold text-amber-900">โหมดคัดลอกงานซ้ำ (Duplicate) — ระบบรันเลข PR ใหม่และล้างไฟล์ใบเสนอราคา/ภาพประกอบเดิมให้แล้ว</div>
             <div class="text-xs text-amber-800 mt-0.5">ช่องที่ไฮไลต์สีเหลืองคือช่องที่มักต้องเปลี่ยน (วันที่, โรงงาน, Job No., Cost Center, I/O) — กดสลับโรงงานด่วนด้านขวาได้เลย</div>
           </div>
           <div class="flex flex-wrap gap-1.5">
@@ -653,7 +744,7 @@ function renderFormTab() {
         <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
             <div class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-violet-600 text-white text-[11px] font-bold mb-1.5">
-              ✨ AI Quotation Auto-Fill (Gemini 2.5 Flash)
+              ✨ AI Quotation Auto-Fill (Gemini 3.5 Flash-Lite)
             </div>
             <h3 class="text-sm font-bold text-slate-900">อัปโหลดใบเสนอราคา (PDF หรือรูปถ่าย) เพื่ออ่านข้อมูลลงฟอร์ม + แนบไฟล์อัตโนมัติ</h3>
             <p class="text-xs text-slate-600 mt-0.5">AI จะดึงรายการสินค้า สเปก หน่วยนับ ราคาต่อหน่วย (ก่อน VAT) จำนวน วัตถุประสงค์ และหมายเหตุ Vendor ให้ทันที ส่วนรหัสภายใน (Cost Center / I/O / Job No.) คุณเลือกเองด้านล่าง</p>
@@ -860,7 +951,7 @@ function renderFormTab() {
               </tbody>
               <tfoot class="bg-slate-50 font-bold">
                 <tr>
-                  <td colspan="8" class="p-3 text-right text-sm text-slate-700">รวมราคาประมาณการทั้งสิ้น (ก่อน VAT):</td>
+                  <td colspan="8" class="p-3 text-right text-sm text-slate-700">รวมราคาตั้งต้น / ประมาณการทั้งสิ้น (ก่อน VAT):</td>
                   <td id="form-grand-total" class="p-3 text-right text-base text-blue-700 font-mono whitespace-nowrap">฿${formatMoney(grandTotal)}</td>
                   <td></td>
                 </tr>
@@ -872,16 +963,60 @@ function renderFormTab() {
           </datalist>
         </div>
 
-        <!-- Row 7: Attachments Section -->
+        <!-- Row 7A: Supporting Photos Section (Shown in A4 Print Appendix!) -->
+        <div class="border border-sky-200 rounded-xl p-4 bg-sky-50/50 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-bold text-slate-900">🖼️ ภาพประกอบงาน / หน้างาน / เครื่องจักร (${photos.length} รูป)</h3>
+              <p class="text-xs text-slate-600">รูปภาพที่แนบในส่วนนี้จะแสดงเป็น <strong>Section ภาพประกอบ (หน้าแนบท้าย A4)</strong> ตอนกด Print อัตโนมัติ พร้อมใส่คำอธิบายใต้ภาพได้</p>
+            </div>
+            <label class="cursor-pointer px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-sm transition">
+              + เพิ่มภาพประกอบ (JPG / PNG)
+              <input type="file" id="form-photo-input" accept="image/jpeg,image/png,image/webp" multiple class="hidden" />
+            </label>
+          </div>
+
+          ${photos.length === 0
+            ? `<div class="text-xs text-slate-400 italic py-3 text-center border border-dashed border-sky-200 rounded-xl bg-white/60">ยังไม่มีภาพประกอบ (สามารถเลือกอัปโหลดได้หลายรูปพร้อมกัน)</div>`
+            : `
+              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                ${photos.map((ph, idx) => {
+                  const thumbUrl = ph._previewUrl || (ph.storage_path ? state.signedUrlCache[ph.storage_path] : '');
+                  return `
+                    <div class="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm flex flex-col">
+                      <div class="relative h-40 bg-slate-100 flex items-center justify-center overflow-hidden">
+                        ${thumbUrl
+                          ? `<img src="${esc(thumbUrl)}" alt="${esc(ph.caption || ph.file_name)}" class="max-w-full max-h-full object-contain cursor-pointer" data-preview-form-photo="${idx}" />`
+                          : `<span class="text-xs text-slate-400">⏳ กำลังโหลดรูป...</span>`}
+                        <span class="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-slate-900/75 text-white text-[10px] font-bold">รูปที่ ${idx + 1}</span>
+                        <div class="absolute top-2 right-2 flex items-center gap-1">
+                          ${idx > 0 ? `<button type="button" data-move-photo-left="${idx}" class="w-6 h-6 rounded bg-white/90 hover:bg-white text-slate-700 text-xs font-bold shadow" title="ย้ายไปทางซ้าย">◀</button>` : ''}
+                          ${idx < photos.length - 1 ? `<button type="button" data-move-photo-right="${idx}" class="w-6 h-6 rounded bg-white/90 hover:bg-white text-slate-700 text-xs font-bold shadow" title="ย้ายไปทางขวา">▶</button>` : ''}
+                          <button type="button" data-remove-form-photo="${idx}" class="w-6 h-6 rounded bg-rose-600/90 hover:bg-rose-600 text-white text-xs font-bold shadow" title="ลบรูป">✕</button>
+                        </div>
+                      </div>
+                      <div class="p-2.5 space-y-1">
+                        <input type="text" data-photo-caption-idx="${idx}" value="${esc(ph.caption || '')}"
+                          placeholder="คำอธิบายภาพ (เช่น สภาพท่อผุ / จุดติดตั้ง)..."
+                          class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs focus:ring-2 focus:ring-sky-400 outline-none" />
+                        <div class="text-[10px] text-slate-400 truncate">${esc(ph.file_name)} • ${formatFileSize(ph.file_size)}</div>
+                      </div>
+                    </div>`;
+                }).join('')}
+              </div>
+            `}
+        </div>
+
+        <!-- Row 7B: Quotation Attachments Section -->
         <div class="border border-slate-200 rounded-xl p-4 bg-slate-50/70 space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 class="text-sm font-bold text-slate-800">ใบเสนอราคาและเอกสารแนบ (${(f.attachments || []).length} รายการ)</h3>
+              <h3 class="text-sm font-bold text-slate-800">📎 ใบเสนอราคาและเอกสารแนบอ้างอิง (${(f.attachments || []).length} รายการ)</h3>
               <p class="text-xs text-slate-500">เก็บไฟล์ PDF/รูปภาพลง Supabase Storage (Private Bucket สูงสุด 5MB/ไฟล์) หรือแนบลิงก์ Google Drive / SharePoint</p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <label class="cursor-pointer px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-xs font-semibold text-slate-700">
-                + อัปโหลดไฟล์แนบ
+                + อัปโหลดใบเสนอราคา
                 <input type="file" id="form-attach-file" accept="application/pdf,image/jpeg,image/png,image/webp" multiple class="hidden" />
               </label>
               <button type="button" id="btn-form-add-link" class="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-xs font-semibold text-slate-700">
@@ -915,12 +1050,17 @@ function renderFormTab() {
             `}
         </div>
 
-        <!-- Row 8: Approver & Remarks -->
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <!-- Row 8: Approver, PO No. (Optional) & Remarks -->
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
           <div>
             <label class="block text-xs font-bold text-slate-700 mb-1">ผู้จัดการฝ่าย / ผู้อนุมัติ</label>
             <input type="text" data-field="approver" value="${esc(f.approver)}" placeholder="ชื่อผู้อนุมัติ (ระบุหรือเว้นว่าง)"
               class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-700 mb-1">เลขที่ PO (ถ้ามีแล้ว)</label>
+            <input type="text" data-field="po_no" value="${esc(f.po_no || '')}" placeholder="กรอกทีหลังในหน้าประวัติได้"
+              class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-mono" />
           </div>
           <div class="md:col-span-2">
             <label class="block text-xs font-bold text-slate-700 mb-1">หมายเหตุ (เช่น ชื่อ Vendor, เลขที่ใบเสนอราคา, เงื่อนไขยืนราคา)</label>
@@ -939,7 +1079,7 @@ function renderFormTab() {
 }
 
 // ============================================================================
-// History Tab
+// History Tab (with Inline PO No. & Final Price editing!)
 // ============================================================================
 function getFilteredHistoryPrs() {
   const { search, requester, plant, costCenter, status } = state.histFilter;
@@ -955,7 +1095,7 @@ function getFilteredHistoryPrs() {
 
     if (q) {
       const hay = [
-        pr.pr_no, pr.job_no, pr.plant, pr.area, pr.asset_name,
+        pr.pr_no, pr.po_no, pr.job_no, pr.plant, pr.area, pr.asset_name,
         pr.objective, pr.cost_center, pr.io_no, pr.requester, pr.remarks,
         ...(pr.pr_items || []).map((i) => `${i.description} ${i.specification} ${i.part_no}`)
       ].join(' ').toLowerCase();
@@ -975,7 +1115,10 @@ function renderHistoryTab() {
     <div class="space-y-4">
       <div class="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <h2 class="text-base font-bold text-slate-900">ประวัติใบ PR ทั้งหมด (${list.length} รายการ)</h2>
+          <div>
+            <h2 class="text-base font-bold text-slate-900">ประวัติใบ PR ทั้งหมด (${list.length} รายการ)</h2>
+            <p class="text-xs text-slate-500">คลิกที่ช่อง <strong>เลขที่ PO</strong> หรือ <strong>ราคาท้ายสุด</strong> เพื่อกรอก/แก้ไขด่วนได้ทันทีในตาราง — กราฟจ่ายจริงในหน้า Dashboard จะอัปเดตตามราคาท้ายสุดทันที</p>
+          </div>
           <div class="flex flex-wrap items-center gap-2">
             <button id="btn-export-xlsx" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm">
               📊 Export Excel (.xlsx)
@@ -988,7 +1131,7 @@ function renderHistoryTab() {
 
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
           <input type="text" id="hist-search" value="${esc(state.histFilter.search)}"
-            placeholder="🔍 ค้นหาเลข PR, รายการ, Job, เครื่องจักร, I/O..."
+            placeholder="🔍 ค้นหา PR, PO, รายการ, Job, เครื่องจักร, I/O..."
             class="px-3 py-2 rounded-xl border border-slate-300 text-sm" />
           <select id="hist-requester" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">
             <option value="all">ผู้เปิด PR ทั้งหมด</option>
@@ -1017,36 +1160,53 @@ function renderHistoryTab() {
             <thead class="bg-slate-50 text-slate-600 text-xs uppercase border-b">
               <tr>
                 <th class="py-3 px-3">เลขที่ PR / วันที่</th>
+                <th class="py-3 px-3">เลขที่ PO</th>
                 <th class="py-3 px-3">โรงงาน / เครื่องจักร</th>
                 <th class="py-3 px-3">วัตถุประสงค์ / รายการ</th>
                 <th class="py-3 px-3">Cost Center / I/O</th>
                 <th class="py-3 px-3">ผู้เปิด</th>
                 <th class="py-3 px-3">กำหนดรับ</th>
-                <th class="py-3 px-3 text-right">งบประมาณการ</th>
-                <th class="py-3 px-3 text-right">จ่ายจริง / สถานะ</th>
+                <th class="py-3 px-3 text-right">ราคาตั้งต้น</th>
+                <th class="py-3 px-3 text-right">ราคาท้ายสุด / สถานะ</th>
                 <th class="py-3 px-3 text-center">จัดการ</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100">
               ${list.length === 0
-                ? `<tr><td colspan="9" class="py-12 text-center text-slate-400">ไม่พบข้อมูลที่ตรงกับเงื่อนไข</td></tr>`
+                ? `<tr><td colspan="10" class="py-12 text-center text-slate-400">ไม่พบข้อมูลที่ตรงกับเงื่อนไข</td></tr>`
                 : list.map((pr) => {
                     const late = isOverdue(pr);
-                    const attCount = (pr.pr_attachments || []).length;
-                    const diff = pr.status === 'closed' && pr.actual_cost !== null
-                      ? Number(pr.actual_cost) - Number(pr.estimated_total)
-                      : null;
+                    const quoteCount = getPrQuotations(pr).length;
+                    const photoCount = getPrPhotos(pr).length;
+                    const isInlineEdit = state.inlinePoEditId === pr.id;
+                    const hasAct = hasActualCost(pr);
+                    const diff = hasAct ? getActualCost(pr) - (Number(pr.estimated_total) || 0) : null;
                     return `
-                      <tr class="hover:bg-blue-50/50 cursor-pointer" data-open-detail="${pr.id}">
+                      <tr class="${isInlineEdit ? 'bg-indigo-50/70' : 'hover:bg-blue-50/50 cursor-pointer'}" ${isInlineEdit ? '' : `data-open-detail="${pr.id}"`}>
                         <td class="py-3 px-3 whitespace-nowrap">
                           <div class="font-bold text-blue-700">${esc(pr.pr_no)}</div>
-                          <div class="text-xs text-slate-400">${formatThaiDate(pr.pr_date)} ${attCount ? `• 📎${attCount}` : ''}</div>
+                          <div class="text-xs text-slate-400">
+                            ${formatThaiDate(pr.pr_date)}
+                            ${quoteCount ? ` • 📎${quoteCount}` : ''}
+                            ${photoCount ? ` • 🖼${photoCount}` : ''}
+                          </div>
                         </td>
+
+                        <!-- PO No. Column (Inline Editable) -->
+                        <td class="py-3 px-3 whitespace-nowrap" onclick="event.stopPropagation()">
+                          ${isInlineEdit
+                            ? `<input type="text" id="inline-po-input" value="${esc(pr.po_no || '')}" placeholder="เช่น 4500123456"
+                                class="w-32 px-2 py-1.5 rounded-lg border-2 border-indigo-400 bg-white text-xs font-mono font-bold focus:outline-none" />`
+                            : pr.po_no
+                              ? `<button type="button" data-inline-po-edit="${pr.id}" class="px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-mono text-xs font-bold border border-indigo-200" title="คลิกเพื่อแก้ไขเลข PO / ราคาท้ายสุด">${esc(pr.po_no)}</button>`
+                              : `<button type="button" data-inline-po-edit="${pr.id}" class="px-2 py-1 rounded-lg border border-dashed border-slate-300 hover:border-indigo-400 hover:text-indigo-600 text-slate-400 text-[11px]" title="คลิกเพื่อใส่เลข PO และราคาท้ายสุด">+ ใส่ PO</button>`}
+                        </td>
+
                         <td class="py-3 px-3">
                           <div class="font-semibold text-slate-800">${esc(pr.plant || '-')} ${pr.area ? `<span class="text-xs text-slate-400">(${esc(pr.area)})</span>` : ''}</div>
                           <div class="text-xs text-slate-500">${esc(pr.asset_name || '-')}</div>
                         </td>
-                        <td class="py-3 px-3 max-w-xs">
+                        <td class="py-3 px-3 max-w-[220px]">
                           <div class="font-medium text-slate-800 truncate">${esc(pr.objective || pr.pr_items?.[0]?.description || '-')}</div>
                           <div class="text-xs text-slate-400">Job: ${esc(pr.job_no || '-')} • ${(pr.pr_items || []).length} รายการ</div>
                         </td>
@@ -1059,23 +1219,46 @@ function renderHistoryTab() {
                           <div class="${late ? 'text-rose-600 font-bold' : 'text-slate-700'}">${formatThaiDate(pr.required_date)}</div>
                           ${late ? `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-bold">เลยกำหนด</span>` : ''}
                         </td>
-                        <td class="py-3 px-3 text-right font-mono font-bold text-slate-800 whitespace-nowrap">
+
+                        <!-- Initial Estimate -->
+                        <td class="py-3 px-3 text-right font-mono font-semibold text-slate-600 whitespace-nowrap">
                           ฿${formatMoney(pr.estimated_total)}
                         </td>
-                        <td class="py-3 px-3 text-right whitespace-nowrap">
-                          ${pr.status === 'closed'
+
+                        <!-- Final / Actual Price & Status (Inline Editable) -->
+                        <td class="py-3 px-3 text-right whitespace-nowrap" onclick="event.stopPropagation()">
+                          ${isInlineEdit
                             ? `
-                              <div class="font-mono font-bold text-emerald-700">฿${formatMoney(pr.actual_cost)}</div>
-                              <div class="text-[11px] ${diff > 0 ? 'text-rose-600' : 'text-emerald-600'}">
-                                ปิดแล้ว (${diff > 0 ? '+' : ''}${formatMoneyShort(diff)})
+                              <div class="flex flex-col items-end gap-1">
+                                <input type="number" step="0.01" id="inline-final-cost-input" value="${hasAct ? pr.actual_cost : ''}" placeholder="ราคาท้ายสุด (บาท)"
+                                  class="w-32 px-2 py-1.5 rounded-lg border-2 border-emerald-400 bg-white text-xs font-mono font-bold text-right focus:outline-none" />
+                                <div class="flex items-center gap-1">
+                                  <button type="button" data-save-inline-po="${pr.id}" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold">💾 บันทึก</button>
+                                  <button type="button" id="btn-cancel-inline-po" class="px-2 py-1 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 text-[11px] font-bold">✕</button>
+                                </div>
                               </div>`
-                            : `<span class="px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-800">รอรับของ</span>`}
+                            : `
+                              <div class="cursor-pointer group" data-inline-po-edit="${pr.id}" title="คลิกเพื่อแก้ไขราคาท้ายสุด / เลข PO">
+                                ${hasAct
+                                  ? `
+                                    <div class="font-mono font-bold text-emerald-700 group-hover:underline">฿${formatMoney(pr.actual_cost)}</div>
+                                    <div class="text-[11px] ${diff > 0 ? 'text-rose-600' : 'text-emerald-600'}">
+                                      ${pr.status === 'closed' ? 'ปิดแล้ว' : 'รอรับ'} (${diff > 0 ? '+' : ''}${formatMoneyShort(diff)})
+                                    </div>`
+                                  : `
+                                    <div class="text-xs text-slate-400 group-hover:text-emerald-700">+ ใส่ราคาท้ายสุด</div>
+                                    <span class="inline-block mt-0.5 px-2 py-0.5 rounded-full text-[10px] font-bold ${pr.status === 'closed' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}">
+                                      ${pr.status === 'closed' ? 'ปิดแล้ว' : 'รอรับของ'}
+                                    </span>`}
+                              </div>`}
                         </td>
+
                         <td class="py-3 px-3 text-center whitespace-nowrap" onclick="event.stopPropagation()">
                           <div class="inline-flex items-center gap-1">
                             <button data-open-detail="${pr.id}" class="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs" title="ดูรายละเอียด">👁</button>
+                            <button data-inline-po-edit="${pr.id}" class="px-2 py-1 rounded-lg bg-indigo-100 hover:bg-indigo-200 text-indigo-800 text-xs font-semibold" title="ใส่/แก้ เลข PO และราคาท้ายสุด">PO/ราคา</button>
                             <button data-duplicate-pr="${pr.id}" class="px-2 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-800 text-xs font-semibold" title="คัดลอกเปิดใบใหม่">คัดลอก</button>
-                            <button data-open-close="${pr.id}" class="px-2 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-800 text-xs font-semibold" title="ปิดงาน/ใส่ยอดจริง">${pr.status === 'closed' ? 'แก้ปิดงาน' : 'ปิดงาน'}</button>
+                            <button data-open-close="${pr.id}" class="px-2 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-800 text-xs font-semibold" title="ปิดงาน/วันรับจริง">${pr.status === 'closed' ? 'แก้ปิดงาน' : 'ปิดงาน'}</button>
                             <button data-print-pr="${pr.id}" class="px-2 py-1 rounded-lg bg-blue-100 hover:bg-blue-200 text-blue-700 text-xs" title="พิมพ์ A4">🖨</button>
                           </div>
                         </td>
@@ -1090,24 +1273,41 @@ function renderHistoryTab() {
 }
 
 // ============================================================================
-// Print Tab
+// Print Tab (with Supporting Photos Toggle & Grid Size!)
 // ============================================================================
 function renderPrintTab() {
   const pr = state.prs.find((p) => p.id === state.printPrId) || state.prs[0] || null;
   if (pr && !state.printPrId) state.printPrId = pr.id;
+  const photos = pr ? getPrPhotos(pr) : [];
 
   return `
     <div class="space-y-4">
       <div class="no-print bg-white rounded-2xl border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
         <div class="flex items-center gap-2.5 flex-wrap">
           <label class="text-sm font-bold text-slate-700">เลือกใบ PR:</label>
-          <select id="print-pr-select" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white min-w-[280px]">
-            ${state.prs.map((p) => `<option value="${p.id}" ${pr?.id === p.id ? 'selected' : ''}>${esc(p.pr_no)} — ${esc(p.plant || '')} ${esc(p.objective || p.pr_items?.[0]?.description || '')}</option>`).join('')}
+          <select id="print-pr-select" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white min-w-[260px]">
+            ${state.prs.map((p) => `<option value="${p.id}" ${pr?.id === p.id ? 'selected' : ''}>${esc(p.pr_no)} ${p.po_no ? `(PO: ${esc(p.po_no)})` : ''} — ${esc(p.plant || '')} ${esc(p.objective || p.pr_items?.[0]?.description || '')}</option>`).join('')}
           </select>
+
+          ${photos.length > 0 ? `
+            <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-50 border border-sky-200 text-xs font-bold text-sky-800 cursor-pointer">
+              <input type="checkbox" id="print-include-photos" ${state.printOptions.includePhotos ? 'checked' : ''} class="rounded" />
+              🖼️ พิมพ์ Section ภาพประกอบ (${photos.length} รูป)
+            </label>
+            ${state.printOptions.includePhotos ? `
+              <select id="print-photo-cols" class="px-2.5 py-1.5 rounded-xl border border-slate-300 text-xs bg-white font-semibold">
+                <option value="2" ${state.printOptions.photoCols === 2 ? 'selected' : ''}>2 รูป/แถว (ใหญ่ชัด)</option>
+                <option value="3" ${state.printOptions.photoCols === 3 ? 'selected' : ''}>3 รูป/แถว (ประหยัดหน้า)</option>
+              </select>
+            ` : ''}
+          ` : `<span class="text-xs text-slate-400">ใบนี้ยังไม่มีภาพประกอบ (เพิ่มได้ในหน้าแก้ไขหรือรายละเอียด)</span>`}
         </div>
+
         ${pr ? `
           <div class="flex flex-wrap items-center gap-2">
-            <button id="btn-do-print" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm">🖨 พิมพ์ / บันทึก PDF (A4)</button>
+            <button id="btn-do-print" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm">
+              ${state.photosLoading ? '⏳ กำลังโหลดรูป...' : '🖨 พิมพ์ / บันทึก PDF (A4)'}
+            </button>
             <button id="btn-export-single-xlsx" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm">📊 ดาวน์โหลด Excel ใบนี้</button>
             <button data-duplicate-pr="${pr.id}" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-sm">📋 คัดลอกเปิดใบใหม่</button>
           </div>
@@ -1115,7 +1315,11 @@ function renderPrintTab() {
       </div>
 
       <div class="overflow-x-auto pb-8 print-reset-container">
-        ${renderPrintSheetHTML(pr, state.masterData)}
+        ${renderPrintSheetHTML(pr, state.masterData, {
+          signedUrls: state.signedUrlCache,
+          includePhotos: state.printOptions.includePhotos,
+          photoCols: state.printOptions.photoCols
+        })}
       </div>
     </div>
   `;
@@ -1128,7 +1332,7 @@ function renderSettingsTab() {
   const currentMeta = MASTER_TYPES.find((t) => t.key === state.settingsType) || MASTER_TYPES[0];
   const items = getMasterList(state.settingsType, false);
 
-  const allFileAtts = state.prs.flatMap((p) => p.pr_attachments || []).filter((a) => a.attachment_type === 'file');
+  const allFileAtts = state.prs.flatMap((p) => p.pr_attachments || []).filter((a) => a.attachment_type !== 'link');
   const totalBytes = allFileAtts.reduce((s, a) => s + (Number(a.file_size) || 0), 0);
   const pctUsed = Math.min(100, (totalBytes / (1024 * 1024 * 1024)) * 100);
 
@@ -1137,7 +1341,7 @@ function renderSettingsTab() {
       <!-- Storage & Backup Bar -->
       <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div class="flex-1">
-          <div class="text-sm font-bold text-slate-800">พื้นที่จัดเก็บใบเสนอราคาบน Supabase Storage (Free Tier 1 GB)</div>
+          <div class="text-sm font-bold text-slate-800">พื้นที่จัดเก็บใบเสนอราคา & ภาพประกอบบน Supabase Storage (Free Tier 1 GB)</div>
           <div class="text-xs text-slate-500 mt-0.5">
             ใช้ไปแล้ว <span class="font-bold text-slate-800">${formatFileSize(totalBytes)}</span> จาก 1 GB (${allFileAtts.length} ไฟล์) • ใบ PR ทั้งหมด ${state.prs.length} ใบ
           </div>
@@ -1241,9 +1445,10 @@ function renderDetailModal() {
   if (!pr) return '';
 
   const late = isOverdue(pr);
-  const diff = pr.status === 'closed' && pr.actual_cost !== null
-    ? Number(pr.actual_cost) - Number(pr.estimated_total)
-    : null;
+  const hasAct = hasActualCost(pr);
+  const diff = hasAct ? getActualCost(pr) - (Number(pr.estimated_total) || 0) : null;
+  const photos = getPrPhotos(pr);
+  const quotes = getPrQuotations(pr);
 
   return `
     <div class="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 no-print" id="modal-detail-backdrop">
@@ -1251,8 +1456,9 @@ function renderDetailModal() {
         <!-- Header -->
         <div class="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
           <div>
-            <div class="flex items-center gap-2">
+            <div class="flex items-center gap-2 flex-wrap">
               <h3 class="text-lg font-bold text-slate-900">${esc(pr.pr_no)}</h3>
+              ${pr.po_no ? `<span class="px-2.5 py-0.5 rounded-full text-xs font-mono font-bold bg-indigo-100 text-indigo-800">PO: ${esc(pr.po_no)}</span>` : ''}
               <span class="px-2.5 py-0.5 rounded-full text-xs font-bold ${pr.status === 'closed' ? 'bg-emerald-100 text-emerald-700' : late ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-800'}">
                 ${pr.status === 'closed' ? 'ปิดงานแล้ว' : late ? 'เลยกำหนดรับของ' : 'รอรับของ/งาน'}
               </span>
@@ -1268,7 +1474,7 @@ function renderDetailModal() {
             <div><span class="text-slate-400 block">หน่วยงาน</span><span class="font-bold text-slate-800">${esc(pr.department || '-')}</span></div>
             <div><span class="text-slate-400 block">Purch Group</span><span class="font-bold text-slate-800">${esc(pr.purch_group || '-')}</span></div>
             <div><span class="text-slate-400 block">โรงงาน / พื้นที่</span><span class="font-bold text-slate-800">${esc(pr.plant || '-')} ${pr.area ? `/ ${esc(pr.area)}` : ''}</span></div>
-            <div><span class="text-slate-400 block">Job No.</span><span class="font-mono font-bold text-slate-800">${esc(pr.job_no || '-')}</span></div>
+            <div><span class="text-slate-400 block">Job No. / PO No.</span><span class="font-mono font-bold text-slate-800">${esc(pr.job_no || '-')} ${pr.po_no ? `/ PO ${esc(pr.po_no)}` : ''}</span></div>
             <div><span class="text-slate-400 block">Cost Center</span><span class="font-mono font-bold text-blue-700">${esc(pr.cost_center || '-')}</span></div>
             <div><span class="text-slate-400 block">I/O No.</span><span class="font-mono font-bold text-indigo-700">${esc(pr.io_no || '-')}</span></div>
             <div><span class="text-slate-400 block">GL Account</span><span class="font-mono font-bold text-slate-800">${esc(pr.gl_account || '-')}</span></div>
@@ -1314,7 +1520,7 @@ function renderDetailModal() {
                 </tbody>
                 <tfoot class="bg-slate-50 font-bold">
                   <tr>
-                    <td colspan="5" class="p-2.5 text-right">รวมงบประมาณการ (ก่อน VAT):</td>
+                    <td colspan="5" class="p-2.5 text-right">รวมราคาตั้งต้น / ประมาณการ (ก่อน VAT):</td>
                     <td class="p-2.5 text-right font-mono text-blue-700 text-sm">฿${formatMoney(pr.estimated_total)}</td>
                   </tr>
                 </tfoot>
@@ -1322,22 +1528,54 @@ function renderDetailModal() {
             </div>
           </div>
 
-          ${pr.status === 'closed' ? `
+          ${(pr.status === 'closed' || hasAct || pr.po_no) ? `
             <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-4 text-xs space-y-1">
-              <div class="font-bold text-emerald-800 text-sm">ข้อมูลปิดงานและค่าใช้จ่ายจริง</div>
-              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
-                <div>วันรับงานจริง: <span class="font-bold">${formatThaiDate(pr.actual_receive_date)}</span></div>
-                <div>ค่าใช้จ่ายจริง: <span class="font-bold font-mono">฿${formatMoney(pr.actual_cost)}</span></div>
-                <div>ส่วนต่างงบ: <span class="font-bold font-mono ${diff > 0 ? 'text-rose-600' : 'text-emerald-700'}">${diff > 0 ? '+' : ''}฿${formatMoney(diff)}</span></div>
+              <div class="font-bold text-emerald-800 text-sm">ข้อมูล PO / ราคาท้ายสุด / การปิดงาน</div>
+              <div class="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-1">
+                <div>เลขที่ PO: <span class="font-bold font-mono">${esc(pr.po_no || '-')}</span></div>
+                <div>วันรับงานจริง: <span class="font-bold">${pr.actual_receive_date ? formatThaiDate(pr.actual_receive_date) : '-'}</span></div>
+                <div>ราคาท้ายสุด/จ่ายจริง: <span class="font-bold font-mono">${hasAct ? `฿${formatMoney(pr.actual_cost)}` : '-'}</span></div>
+                <div>ส่วนต่างงบ: <span class="font-bold font-mono ${diff !== null ? (diff > 0 ? 'text-rose-600' : 'text-emerald-700') : ''}">${diff !== null ? `${diff > 0 ? '+' : ''}฿${formatMoney(diff)}` : '-'}</span></div>
               </div>
               ${pr.close_note ? `<div class="text-slate-600 pt-1">หมายเหตุปิดงาน: ${esc(pr.close_note)}</div>` : ''}
             </div>
           ` : ''}
 
-          <!-- Attachments inside Detail Modal -->
+          <!-- Supporting Photos inside Detail Modal -->
+          <div class="border border-sky-200 rounded-xl p-4 bg-sky-50/50 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-xs font-bold text-slate-800">🖼️ ภาพประกอบ (${photos.length} รูป — แสดงตอนพิมพ์ A4)</div>
+              <label class="cursor-pointer px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold">
+                + เพิ่มภาพประกอบ
+                <input type="file" id="detail-attach-photo" accept="image/jpeg,image/png,image/webp" multiple class="hidden" />
+              </label>
+            </div>
+            ${photos.length === 0
+              ? `<div class="text-xs text-slate-400">ยังไม่มีภาพประกอบ</div>`
+              : `
+                <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                  ${photos.map((ph, idx) => {
+                    const thumb = ph.storage_path ? state.signedUrlCache[ph.storage_path] : '';
+                    return `
+                      <div class="bg-white border border-slate-200 rounded-lg overflow-hidden flex flex-col">
+                        <div class="h-32 bg-slate-100 flex items-center justify-center overflow-hidden relative">
+                          ${thumb
+                            ? `<img src="${esc(thumb)}" alt="${esc(ph.caption || ph.file_name)}" class="max-w-full max-h-full object-contain cursor-pointer" data-view-saved-att="${ph.id}" />`
+                            : `<span class="text-[11px] text-slate-400">⏳ โหลดรูป...</span>`}
+                          <span class="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[10px] font-bold">รูปที่ ${idx + 1}</span>
+                          <button data-delete-saved-att="${ph.id}" class="absolute top-1.5 right-1.5 w-5 h-5 rounded bg-rose-600 text-white text-[10px] font-bold" title="ลบรูป">✕</button>
+                        </div>
+                        <div class="p-2 text-[11px] text-slate-700 truncate">${esc(ph.caption || ph.file_name)}</div>
+                      </div>`;
+                  }).join('')}
+                </div>
+              `}
+          </div>
+
+          <!-- Quotation Attachments inside Detail Modal -->
           <div class="border border-slate-200 rounded-xl p-4 bg-slate-50 space-y-2.5">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="text-xs font-bold text-slate-700">ใบเสนอราคา / เอกสารแนบ (${(pr.pr_attachments || []).length})</div>
+              <div class="text-xs font-bold text-slate-700">📎 ใบเสนอราคา / เอกสารแนบ (${quotes.length})</div>
               <div class="flex items-center gap-2">
                 <label class="cursor-pointer px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-xs font-semibold">
                   + อัปโหลดไฟล์เพิ่ม
@@ -1348,11 +1586,11 @@ function renderDetailModal() {
                 </button>
               </div>
             </div>
-            ${(pr.pr_attachments || []).length === 0
+            ${quotes.length === 0
               ? `<div class="text-xs text-slate-400">ยังไม่มีใบเสนอราคาแนบ</div>`
               : `
                 <div class="space-y-1.5">
-                  ${pr.pr_attachments.map((att) => `
+                  ${quotes.map((att) => `
                     <div class="bg-white border border-slate-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2 text-xs">
                       <div class="min-w-0">
                         <div class="font-semibold text-slate-800 truncate">${att.attachment_type === 'link' ? '🔗' : '📎'} ${esc(att.file_name)}</div>
@@ -1397,7 +1635,7 @@ function renderCloseModal() {
   if (!pr) return '';
 
   const initDate = pr.actual_receive_date || todayISO();
-  const initCost = pr.actual_cost !== null && pr.actual_cost !== undefined ? pr.actual_cost : pr.estimated_total;
+  const initCost = hasActualCost(pr) ? pr.actual_cost : pr.estimated_total;
   const est = Number(pr.estimated_total) || 0;
   const diff = (Number(initCost) || 0) - est;
 
@@ -1406,25 +1644,30 @@ function renderCloseModal() {
       <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
         <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-emerald-50">
           <div>
-            <h3 class="text-base font-bold text-emerald-900">ปิดงานรับของ / บันทึกค่าใช้จ่ายจริง</h3>
-            <p class="text-xs text-emerald-700">${esc(pr.pr_no)} • งบประมาณการ ฿${formatMoney(est)}</p>
+            <h3 class="text-base font-bold text-emerald-900">ปิดงานรับของ / บันทึก PO & ค่าใช้จ่ายจริง</h3>
+            <p class="text-xs text-emerald-700">${esc(pr.pr_no)} • ราคาตั้งต้น ฿${formatMoney(est)}</p>
           </div>
           <button id="btn-cancel-close" class="text-slate-500 hover:text-slate-800 font-bold">✕</button>
         </div>
         <form id="close-job-form" class="p-5 space-y-4">
           <div>
+            <label class="block text-xs font-bold text-slate-700 mb-1">เลขที่ PO (Purchase Order)</label>
+            <input type="text" id="close-po-no" value="${esc(pr.po_no || '')}" placeholder="เช่น 4500123456"
+              class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-mono font-bold" />
+          </div>
+          <div>
             <label class="block text-xs font-bold text-slate-700 mb-1">วันที่รับของ / ปิดงานจริง *</label>
             <input type="date" id="close-actual-date" required value="${esc(initDate)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
           </div>
           <div>
-            <label class="block text-xs font-bold text-slate-700 mb-1">ค่าใช้จ่ายจริง (บาท ก่อน VAT) *</label>
+            <label class="block text-xs font-bold text-slate-700 mb-1">ราคาท้ายสุด / ค่าใช้จ่ายจริง (บาท ก่อน VAT) *</label>
             <input type="number" step="0.01" id="close-actual-cost" required value="${initCost}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-mono font-bold" />
             <div id="close-variance-preview" class="text-xs mt-1.5 font-semibold ${diff > 0 ? 'text-rose-600' : 'text-emerald-600'}">
-              ส่วนต่างจากประมาณการ: ${diff > 0 ? '+' : ''}฿${formatMoney(diff)}
+              ส่วนต่างจากราคาตั้งต้น: ${diff > 0 ? '+' : ''}฿${formatMoney(diff)}
             </div>
           </div>
           <div>
-            <label class="block text-xs font-bold text-slate-700 mb-1">หมายเหตุการรับงาน / เลขที่ PO / Invoice</label>
+            <label class="block text-xs font-bold text-slate-700 mb-1">หมายเหตุการรับงาน / Invoice</label>
             <textarea id="close-note" rows="2" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm">${esc(pr.close_note || '')}</textarea>
           </div>
           <div class="flex items-center justify-between pt-2">
@@ -1487,7 +1730,7 @@ function renderApp() {
   const tabs = [
     { id: 'dashboard', label: '📊 ภาพรวม & กราฟ' },
     { id: 'form', label: state.editingId ? '✏️ แก้ไขใบ PR' : '➕ เปิดใบ PR ใหม่' },
-    { id: 'history', label: `📁 ประวัติ & ปิดงาน (${state.prs.length})` },
+    { id: 'history', label: `📁 ประวัติ & PO (${state.prs.length})` },
     { id: 'print', label: '🖨 พิมพ์ A4' },
     { id: 'settings', label: '⚙️ ตั้งค่า Master Data' }
   ];
@@ -1587,7 +1830,14 @@ function bindGlobalEvents() {
   document.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.activeTab = btn.dataset.tab;
+      state.inlinePoEditId = null;
       renderApp();
+      if (state.activeTab === 'print' && state.printPrId) {
+        const pr = state.prs.find((p) => p.id === state.printPrId);
+        if (pr) ensurePhotoUrlsLoaded(getPrPhotos(pr));
+      } else if (state.activeTab === 'form' && state.form?.photos?.length) {
+        ensurePhotoUrlsLoaded(state.form.photos);
+      }
     });
   });
 
@@ -1600,22 +1850,10 @@ function bindGlobalEvents() {
   });
 
   // Dashboard filters
-  document.getElementById('dash-f-requester')?.addEventListener('change', (e) => {
-    state.dashFilter.requester = e.target.value;
-    renderApp();
-  });
-  document.getElementById('dash-f-plant')?.addEventListener('change', (e) => {
-    state.dashFilter.plant = e.target.value;
-    renderApp();
-  });
-  document.getElementById('dash-f-status')?.addEventListener('change', (e) => {
-    state.dashFilter.status = e.target.value;
-    renderApp();
-  });
-  document.getElementById('dash-f-period')?.addEventListener('change', (e) => {
-    state.dashFilter.period = e.target.value;
-    renderApp();
-  });
+  document.getElementById('dash-f-requester')?.addEventListener('change', (e) => { state.dashFilter.requester = e.target.value; renderApp(); });
+  document.getElementById('dash-f-plant')?.addEventListener('change', (e) => { state.dashFilter.plant = e.target.value; renderApp(); });
+  document.getElementById('dash-f-status')?.addEventListener('change', (e) => { state.dashFilter.status = e.target.value; renderApp(); });
+  document.getElementById('dash-f-period')?.addEventListener('change', (e) => { state.dashFilter.period = e.target.value; renderApp(); });
   document.getElementById('dash-f-reset')?.addEventListener('click', () => {
     state.dashFilter = { requester: 'all', plant: 'all', status: 'all', period: 'all', forecastMode: state.dashFilter.forecastMode };
     renderApp();
@@ -1656,12 +1894,83 @@ function bindGlobalEvents() {
     showToast('ส่งออกไฟล์ CSV เรียบร้อยแล้ว', 'success');
   });
 
+  // History Inline PO & Final Price editing
+  document.querySelectorAll('[data-inline-po-edit]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.inlinePoEditId = el.dataset.inlinePoEdit;
+      renderApp();
+      const poInp = document.getElementById('inline-po-input');
+      if (poInp) poInp.focus();
+    });
+  });
+
+  document.getElementById('btn-cancel-inline-po')?.addEventListener('click', () => {
+    state.inlinePoEditId = null;
+    renderApp();
+  });
+
+  const saveInlinePoHandler = async (prId) => {
+    const poVal = (document.getElementById('inline-po-input')?.value || '').trim();
+    const costRaw = (document.getElementById('inline-final-cost-input')?.value || '').trim();
+    const actualCost = costRaw === '' ? null : Number(costRaw);
+
+    if (costRaw !== '' && Number.isNaN(actualCost)) {
+      showToast('กรุณากรอกราคาท้ายสุดเป็นตัวเลข', 'warning');
+      return;
+    }
+
+    const { error } = await supabase
+      .from('purchase_requests')
+      .update({ po_no: poVal, actual_cost: actualCost })
+      .eq('id', prId);
+
+    if (error) {
+      showToast(`บันทึกเลข PO / ราคาท้ายสุดไม่สำเร็จ: ${error.message}`, 'error');
+      return;
+    }
+    state.inlinePoEditId = null;
+    showToast('อัปเดตเลข PO และราคาท้ายสุดเรียบร้อยแล้ว', 'success');
+    await loadAllData();
+  };
+
+  document.querySelectorAll('[data-save-inline-po]').forEach((btn) => {
+    btn.addEventListener('click', () => saveInlinePoHandler(btn.dataset.saveInlinePo));
+  });
+
+  ['inline-po-input', 'inline-final-cost-input'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && state.inlinePoEditId) {
+        e.preventDefault();
+        saveInlinePoHandler(state.inlinePoEditId);
+      } else if (e.key === 'Escape') {
+        state.inlinePoEditId = null;
+        renderApp();
+      }
+    });
+  });
+
   // Print tab
   document.getElementById('print-pr-select')?.addEventListener('change', (e) => {
     state.printPrId = e.target.value;
     renderApp();
+    const pr = state.prs.find((p) => p.id === state.printPrId);
+    if (pr) ensurePhotoUrlsLoaded(getPrPhotos(pr));
   });
-  document.getElementById('btn-do-print')?.addEventListener('click', () => window.print());
+  document.getElementById('print-include-photos')?.addEventListener('change', (e) => {
+    state.printOptions.includePhotos = e.target.checked;
+    renderApp();
+  });
+  document.getElementById('print-photo-cols')?.addEventListener('change', (e) => {
+    state.printOptions.photoCols = Number(e.target.value) || 2;
+    renderApp();
+  });
+  document.getElementById('btn-do-print')?.addEventListener('click', async () => {
+    const pr = state.prs.find((p) => p.id === state.printPrId);
+    if (pr && state.printOptions.includePhotos) {
+      await ensurePhotoUrlsLoaded(getPrPhotos(pr));
+    }
+    window.print();
+  });
   document.getElementById('btn-export-single-xlsx')?.addEventListener('click', () => {
     const pr = state.prs.find((p) => p.id === state.printPrId);
     if (pr) exportSinglePRToExcel(pr);
@@ -1672,6 +1981,8 @@ function bindGlobalEvents() {
     el.addEventListener('click', () => {
       state.detailPrId = el.dataset.openDetail;
       renderApp();
+      const pr = state.prs.find((p) => p.id === state.detailPrId);
+      if (pr) ensurePhotoUrlsLoaded(getPrPhotos(pr));
     });
   });
   document.querySelectorAll('[data-open-close]').forEach((el) => {
@@ -1686,6 +1997,8 @@ function bindGlobalEvents() {
       state.detailPrId = null;
       state.activeTab = 'print';
       renderApp();
+      const pr = state.prs.find((p) => p.id === state.printPrId);
+      if (pr) ensurePhotoUrlsLoaded(getPrPhotos(pr));
     });
   });
   document.querySelectorAll('[data-duplicate-pr]').forEach((el) => {
@@ -1698,7 +2011,6 @@ function bindGlobalEvents() {
     el.addEventListener('click', () => handleDeletePR(el.dataset.deletePr));
   });
 
-  // Form events
   if (state.activeTab === 'form') bindFormEvents();
   if (state.activeTab === 'settings') bindSettingsEvents();
   bindModalEvents();
@@ -1714,7 +2026,6 @@ function bindFormEvents() {
     });
     el.addEventListener('change', (e) => {
       f[el.dataset.field] = e.target.value;
-      // Auto-map default cost center when plant changes
       if (el.dataset.field === 'plant') {
         const plObj = getMasterList('plant').find((p) => p.code === e.target.value);
         if (plObj?.meta?.default_cost_center) {
@@ -1733,7 +2044,6 @@ function bindFormEvents() {
     });
   });
 
-  // Quick Plant Switcher in Duplicate Mode
   document.querySelectorAll('[data-quick-plant]').forEach((btn) => {
     btn.addEventListener('click', () => {
       f.plant = btn.dataset.quickPlant;
@@ -1743,7 +2053,6 @@ function bindFormEvents() {
     });
   });
 
-  // Item rows
   document.querySelectorAll('[data-item-field]').forEach((inp) => {
     inp.addEventListener('input', (e) => {
       const idx = Number(inp.dataset.itemIdx);
@@ -1788,7 +2097,80 @@ function bindFormEvents() {
     renderApp();
   });
 
-  // Manual file attachments on form
+  // 🖼️ Supporting Photos upload, caption, reorder, preview, delete
+  document.getElementById('form-photo-input')?.addEventListener('change', async (e) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+    f.photos = f.photos || [];
+    for (const file of files) {
+      try {
+        showToast(`กำลังอัปโหลดภาพประกอบ ${file.name}...`, 'info');
+        const uploaded = await uploadPhotoFile(file, f.pr_no || 'draft');
+        f.photos.push(uploaded);
+        showToast(`เพิ่มภาพประกอบ ${file.name} สำเร็จ`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+    renderApp();
+  });
+
+  document.querySelectorAll('[data-photo-caption-idx]').forEach((inp) => {
+    inp.addEventListener('input', (e) => {
+      const idx = Number(inp.dataset.photoCaptionIdx);
+      if (f.photos?.[idx]) f.photos[idx].caption = e.target.value;
+    });
+  });
+
+  document.querySelectorAll('[data-move-photo-left]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.movePhotoLeft);
+      if (idx > 0 && f.photos?.[idx]) {
+        [f.photos[idx - 1], f.photos[idx]] = [f.photos[idx], f.photos[idx - 1]];
+        renderApp();
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-move-photo-right]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.movePhotoRight);
+      if (f.photos && idx < f.photos.length - 1) {
+        [f.photos[idx + 1], f.photos[idx]] = [f.photos[idx], f.photos[idx + 1]];
+        renderApp();
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-preview-form-photo]').forEach((img) => {
+    img.addEventListener('click', async () => {
+      const ph = f.photos?.[Number(img.dataset.previewFormPhoto)];
+      if (!ph) return;
+      if (ph._previewUrl) {
+        state.viewerModal = { title: ph.caption || ph.file_name, url: ph._previewUrl, mimeType: ph.mime_type || 'image/jpeg' };
+        renderApp();
+      } else {
+        await openAttachmentPreview(ph);
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-remove-form-photo]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const idx = Number(btn.dataset.removeFormPhoto);
+      const ph = f.photos?.[idx];
+      if (!ph) return;
+      if (ph.id) {
+        state.removedSavedAttachments.push(ph);
+      } else if (ph.storage_path) {
+        await deleteQuotationFile(ph.storage_path);
+      }
+      f.photos.splice(idx, 1);
+      renderApp();
+    });
+  });
+
+  // Manual quotation file attachments on form
   document.getElementById('form-attach-file')?.addEventListener('change', async (e) => {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
@@ -1812,6 +2194,7 @@ function bindFormEvents() {
     f.attachments.push({
       attachment_type: 'link',
       file_name: name.trim(),
+      caption: '',
       external_url: url.trim(),
       storage_path: null,
       mime_type: 'text/uri-list',
@@ -1951,6 +2334,7 @@ async function handleSavePR() {
 
   const payload = {
     pr_no: f.pr_no.trim(),
+    po_no: (f.po_no || '').trim(),
     pr_date: f.pr_date || todayISO(),
     required_date: f.required_date || null,
     department: f.department || '',
@@ -1972,6 +2356,8 @@ async function handleSavePR() {
     estimated_total: estimatedTotal
   };
 
+  const allFormAttachments = [...(f.attachments || []), ...(f.photos || [])];
+
   try {
     let savedPrId = state.editingId;
 
@@ -1982,7 +2368,6 @@ async function handleSavePR() {
         .eq('id', state.editingId);
       if (upErr) throw upErr;
 
-      // Replace items
       await supabase.from('pr_items').delete().eq('pr_id', state.editingId);
       const { error: itemErr } = await supabase.from('pr_items').insert(
         validItems.map((it, idx) => ({
@@ -1999,20 +2384,29 @@ async function handleSavePR() {
       );
       if (itemErr) throw itemErr;
 
-      // Delete removed attachments
+      // Delete removed attachments/photos
       for (const rem of state.removedSavedAttachments) {
         if (rem.id) await supabase.from('pr_attachments').delete().eq('id', rem.id);
         if (rem.storage_path) await deleteQuotationFile(rem.storage_path);
       }
 
-      // Insert newly added attachments
-      const newAtts = (f.attachments || []).filter((a) => !a.id);
+      // Update captions on existing saved photos
+      for (const ph of (f.photos || []).filter((p) => p.id)) {
+        await supabase
+          .from('pr_attachments')
+          .update({ caption: ph.caption || '' })
+          .eq('id', ph.id);
+      }
+
+      // Insert newly added attachments & photos
+      const newAtts = allFormAttachments.filter((a) => !a.id);
       if (newAtts.length > 0) {
         const { error: attErr } = await supabase.from('pr_attachments').insert(
           newAtts.map((a) => ({
             pr_id: state.editingId,
             attachment_type: a.attachment_type,
             file_name: a.file_name,
+            caption: a.caption || '',
             storage_path: a.storage_path,
             external_url: a.external_url,
             mime_type: a.mime_type,
@@ -2048,12 +2442,13 @@ async function handleSavePR() {
       );
       if (itemErr) throw itemErr;
 
-      if ((f.attachments || []).length > 0) {
+      if (allFormAttachments.length > 0) {
         const { error: attErr } = await supabase.from('pr_attachments').insert(
-          f.attachments.map((a) => ({
+          allFormAttachments.map((a) => ({
             pr_id: savedPrId,
             attachment_type: a.attachment_type,
             file_name: a.file_name,
+            caption: a.caption || '',
             storage_path: a.storage_path,
             external_url: a.external_url,
             mime_type: a.mime_type,
@@ -2072,9 +2467,9 @@ async function handleSavePR() {
     state.aiSummary = null;
     state.removedSavedAttachments = [];
     state.printPrId = savedPrId;
+    state.activeTab = 'print';
     await loadAllData();
     state.form = createEmptyForm();
-    state.activeTab = 'print';
     renderApp();
   } catch (err) {
     console.error(err);
@@ -2092,6 +2487,7 @@ function startDuplicatePR(prId) {
   state.detailPrId = null;
   state.form = {
     pr_no: generateNextPrNo(state.prs),
+    po_no: '',
     pr_date: todayISO(),
     required_date: addDaysISO(todayISO(), 14),
     department: src.department || '',
@@ -2119,7 +2515,8 @@ function startDuplicatePR(prId) {
       unit_price: Number(it.unit_price) || 0,
       quantity: Number(it.quantity) || 1
     })),
-    attachments: [] // เคลียร์ไฟล์ใบเสนอราคาเดิมอัตโนมัติ
+    attachments: [],
+    photos: []
   };
   state.activeTab = 'form';
   showToast(`คัดลอกจาก ${src.pr_no} แล้ว — กรุณาตรวจเปลี่ยนโรงงาน/วันที่/Job No.`, 'info');
@@ -2134,8 +2531,11 @@ function startEditPR(prId) {
   state.aiSummary = null;
   state.removedSavedAttachments = [];
   state.detailPrId = null;
+  const photos = getPrPhotos(src).map((a) => ({ ...a }));
+  const quotes = getPrQuotations(src).map((a) => ({ ...a }));
   state.form = {
     pr_no: src.pr_no,
+    po_no: src.po_no || '',
     pr_date: src.pr_date || todayISO(),
     required_date: src.required_date || '',
     department: src.department || '',
@@ -2165,16 +2565,18 @@ function startEditPR(prId) {
           quantity: Number(it.quantity) || 1
         }))
       : [{ item_code: '', description: '', specification: '', part_no: '', unit: 'JOB', unit_price: 0, quantity: 1 }],
-    attachments: (src.pr_attachments || []).map((a) => ({ ...a }))
+    attachments: quotes,
+    photos
   };
   state.activeTab = 'form';
   renderApp();
+  if (photos.length > 0) ensurePhotoUrlsLoaded(photos);
 }
 
 async function handleDeletePR(prId) {
   const pr = state.prs.find((p) => p.id === prId);
   if (!pr) return;
-  if (!confirm(`ยืนยันการลบใบ PR ${pr.pr_no} ถาวร? (ไฟล์แนบทั้งหมดในใบนี้จะถูกลบด้วย)`)) return;
+  if (!confirm(`ยืนยันการลบใบ PR ${pr.pr_no} ถาวร? (ไฟล์แนบและภาพประกอบทั้งหมดในใบนี้จะถูกลบด้วย)`)) return;
   try {
     for (const att of pr.pr_attachments || []) {
       if (att.storage_path) await deleteQuotationFile(att.storage_path);
@@ -2197,10 +2599,11 @@ async function openAttachmentPreview(att) {
   }
   if (!att.storage_path) return;
   try {
-    showToast('กำลังเปิดเอกสาร...', 'info');
-    const signedUrl = await getSignedQuotationUrl(att.storage_path);
+    const cached = state.signedUrlCache[att.storage_path];
+    const signedUrl = cached || await getSignedQuotationUrl(att.storage_path);
+    state.signedUrlCache[att.storage_path] = signedUrl;
     state.viewerModal = {
-      title: att.file_name,
+      title: att.caption || att.file_name,
       url: signedUrl,
       mimeType: att.mime_type || ''
     };
@@ -2215,6 +2618,30 @@ function bindModalEvents() {
   document.getElementById('btn-close-detail')?.addEventListener('click', () => {
     state.detailPrId = null;
     renderApp();
+  });
+
+  // Upload supporting photos inside Detail Modal
+  document.getElementById('detail-attach-photo')?.addEventListener('change', async (e) => {
+    const files = Array.from(e.target.files || []);
+    const pr = state.prs.find((p) => p.id === state.detailPrId);
+    if (!files.length || !pr) return;
+    for (const file of files) {
+      try {
+        showToast(`กำลังอัปโหลดภาพประกอบ ${file.name}...`, 'info');
+        const uploaded = await uploadPhotoFile(file, pr.pr_no);
+        const { _previewUrl, ...dbRow } = uploaded;
+        const { error } = await supabase.from('pr_attachments').insert({
+          pr_id: pr.id,
+          ...dbRow,
+          uploaded_by: state.user.id
+        });
+        if (error) throw error;
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+    showToast('เพิ่มภาพประกอบเรียบร้อยแล้ว', 'success');
+    await loadAllData();
   });
 
   document.getElementById('detail-attach-file')?.addEventListener('change', async (e) => {
@@ -2267,13 +2694,13 @@ function bindModalEvents() {
 
   document.querySelectorAll('[data-delete-saved-att]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      if (!confirm('ยืนยันลบไฟล์แนบนี้?')) return;
+      if (!confirm('ยืนยันลบไฟล์แนบ/รูปภาพนี้?')) return;
       const pr = state.prs.find((p) => p.id === state.detailPrId);
       const att = pr?.pr_attachments?.find((a) => a.id === btn.dataset.deleteSavedAtt);
       if (!att) return;
       if (att.storage_path) await deleteQuotationFile(att.storage_path);
       await supabase.from('pr_attachments').delete().eq('id', att.id);
-      showToast('ลบไฟล์แนบแล้ว', 'success');
+      showToast('ลบรายการแล้ว', 'success');
       await loadAllData();
     });
   });
@@ -2290,13 +2717,14 @@ function bindModalEvents() {
     const prev = document.getElementById('close-variance-preview');
     if (prev) {
       prev.className = `text-xs mt-1.5 font-semibold ${diff > 0 ? 'text-rose-600' : 'text-emerald-600'}`;
-      prev.textContent = `ส่วนต่างจากประมาณการ: ${diff > 0 ? '+' : ''}฿${formatMoney(diff)}`;
+      prev.textContent = `ส่วนต่างจากราคาตั้งต้น: ${diff > 0 ? '+' : ''}฿${formatMoney(diff)}`;
     }
   });
 
   document.getElementById('close-job-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const prId = state.closePrId;
+    const poNo = (document.getElementById('close-po-no')?.value || '').trim();
     const actualDate = document.getElementById('close-actual-date').value;
     const actualCost = Number(document.getElementById('close-actual-cost').value) || 0;
     const closeNote = document.getElementById('close-note').value.trim();
@@ -2305,6 +2733,7 @@ function bindModalEvents() {
       .from('purchase_requests')
       .update({
         status: 'closed',
+        po_no: poNo,
         actual_receive_date: actualDate,
         actual_cost: actualCost,
         close_note: closeNote
@@ -2316,7 +2745,7 @@ function bindModalEvents() {
       return;
     }
     state.closePrId = null;
-    showToast('บันทึกปิดงานและค่าใช้จ่ายจริงเรียบร้อยแล้ว', 'success');
+    showToast('บันทึกปิดงานและราคาจ่ายจริงเรียบร้อยแล้ว', 'success');
     await loadAllData();
   });
 
@@ -2324,12 +2753,12 @@ function bindModalEvents() {
     const prId = state.closePrId;
     const { error } = await supabase
       .from('purchase_requests')
-      .update({ status: 'open', actual_receive_date: null, actual_cost: null })
+      .update({ status: 'open', actual_receive_date: null })
       .eq('id', prId);
     if (error) showToast(error.message, 'error');
     else {
       state.closePrId = null;
-      showToast('เปลี่ยนสถานะกลับเป็นรอรับของแล้ว', 'info');
+      showToast('เปลี่ยนสถานะกลับเป็นรอรับของแล้ว (ยังคงเลข PO และราคาท้ายสุดไว้)', 'info');
       await loadAllData();
     }
   });

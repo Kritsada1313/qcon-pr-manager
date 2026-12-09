@@ -11,7 +11,7 @@ export const supabase = isSupabaseConfigured
   : null;
 
 /**
- * บีบอัดรูปถ่ายใบเสนอราคาฝั่ง Browser (ลดขนาดจาก 4-5MB เหลือ ~300KB โดยตัวหนังสือยังคมชัด)
+ * บีบอัดรูปภาพฝั่ง Browser (ลดขนาดจาก 4-5MB เหลือ ~300KB โดยยังคมชัด)
  */
 export async function compressImageIfNeeded(file, maxDim = 1800, quality = 0.82) {
   if (!file.type.startsWith('image/') || file.size <= 450 * 1024) {
@@ -77,7 +77,7 @@ export async function uploadQuotationFile(file, folderPrefix = 'general') {
     .replace(/\.[^.]+$/, '')
     .replace(/[^a-zA-Z0-9_-]/g, '_')
     .slice(0, 40) || 'quotation';
-  const storagePath = `${safeFolder}/${Date.now()}_${safeBase}.${ext}`;
+  const storagePath = `${safeFolder}/${Date.now()}_${Math.random().toString(36).slice(2, 6)}_${safeBase}.${ext}`;
 
   const { error } = await supabase.storage
     .from(QUOTATION_BUCKET)
@@ -91,6 +91,7 @@ export async function uploadQuotationFile(file, folderPrefix = 'general') {
   return {
     attachment_type: 'file',
     file_name: file.name,
+    caption: '',
     storage_path: storagePath,
     external_url: null,
     mime_type: processed.type,
@@ -99,7 +100,52 @@ export async function uploadQuotationFile(file, folderPrefix = 'general') {
 }
 
 /**
- * สร้าง Signed URL ชั่วคราว (15 นาที) สำหรับเปิดดูไฟล์ใบเสนอราคาใน Private Bucket
+ * อัปโหลดภาพประกอบ (Supporting Photo) สำหรับแสดงในใบ PR และหน้าพิมพ์ A4
+ */
+export async function uploadPhotoFile(file, folderPrefix = 'general') {
+  if (!supabase) throw new Error('ยังไม่ได้เชื่อมต่อ Supabase');
+
+  const allowed = ['image/jpeg', 'image/png', 'image/webp'];
+  if (!allowed.includes(file.type)) {
+    throw new Error('ภาพประกอบรองรับเฉพาะไฟล์รูปภาพ JPG, PNG และ WEBP เท่านั้น');
+  }
+
+  const processed = await compressImageIfNeeded(file, 1600, 0.82);
+  if (processed.size > 5 * 1024 * 1024) {
+    throw new Error('ขนาดรูปภาพเกิน 5 MB กรุณาย่อขนาดรูปก่อนอัปโหลด');
+  }
+
+  const safeFolder = String(folderPrefix).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const ext = processed.name.split('.').pop()?.toLowerCase() || 'jpg';
+  const safeBase = processed.name
+    .replace(/\.[^.]+$/, '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 40) || 'photo';
+  const storagePath = `${safeFolder}/photos/${Date.now()}_${Math.random().toString(36).slice(2, 6)}_${safeBase}.${ext}`;
+
+  const { error } = await supabase.storage
+    .from(QUOTATION_BUCKET)
+    .upload(storagePath, processed, {
+      contentType: processed.type,
+      upsert: false
+    });
+
+  if (error) throw error;
+
+  return {
+    attachment_type: 'photo',
+    file_name: file.name,
+    caption: '',
+    storage_path: storagePath,
+    external_url: null,
+    mime_type: processed.type,
+    file_size: processed.size,
+    _previewUrl: URL.createObjectURL(processed)
+  };
+}
+
+/**
+ * สร้าง Signed URL ชั่วคราว (15 นาที) สำหรับเปิดดูไฟล์ใน Private Bucket
  */
 export async function getSignedQuotationUrl(storagePath) {
   if (!supabase) throw new Error('ยังไม่ได้เชื่อมต่อ Supabase');
@@ -108,6 +154,26 @@ export async function getSignedQuotationUrl(storagePath) {
     .createSignedUrl(storagePath, 900);
   if (error) throw error;
   return data.signedUrl;
+}
+
+/**
+ * สร้าง Signed URL แบบกลุ่ม (Batch) สำหรับโหลดภาพประกอบหลายรูปพร้อมกัน
+ */
+export async function getSignedUrlsBatch(storagePaths = []) {
+  if (!supabase || !storagePaths.length) return {};
+  const uniquePaths = Array.from(new Set(storagePaths.filter(Boolean)));
+  if (!uniquePaths.length) return {};
+  const { data, error } = await supabase.storage
+    .from(QUOTATION_BUCKET)
+    .createSignedUrls(uniquePaths, 3600);
+  if (error) throw error;
+  const map = {};
+  for (const item of data || []) {
+    if (item.path && item.signedUrl) {
+      map[item.path] = item.signedUrl;
+    }
+  }
+  return map;
 }
 
 /**
