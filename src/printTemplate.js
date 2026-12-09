@@ -259,8 +259,19 @@ export function renderPrintSheetHTML(pr, masterData = [], options = {}) {
                 <div class="text-[9.5px] mt-1">ผู้เสนอซื้อ / วันที่ ${formatThaiDate(pr.pr_date)}</div>
               </div>
               <div>
-                <div class="border-b border-slate-800 pb-0.5 min-h-[18px]">${esc(pr.approver || '')}</div>
-                <div class="text-[9.5px] mt-1">ผู้จัดการฝ่าย / วันที่ ...................</div>
+                <div class="border-b border-slate-800 pb-0.5 min-h-[18px] ${pr.approval_status === 'approved' ? 'font-bold text-emerald-900' : ''}">
+                  ${pr.approval_status === 'approved'
+                    ? esc(pr.approved_by_name || pr.approved_by_email || pr.approver || '')
+                    : esc(pr.approver || '')}
+                </div>
+                <div class="text-[9.5px] mt-1">
+                  ${pr.approval_status === 'approved'
+                    ? `ผู้จัดการฝ่าย / วันที่ ${formatThaiDate(pr.approved_at)}`
+                    : 'ผู้จัดการฝ่าย / วันที่ ...................'}
+                </div>
+                ${pr.approval_status === 'approved' && pr.approved_by_email
+                  ? `<div class="text-[8.5px] text-slate-600 mt-0.5">✓ อนุมัติโดย: ${esc(pr.approved_by_email)}</div>`
+                  : ''}
               </div>
             </div>
           </td>

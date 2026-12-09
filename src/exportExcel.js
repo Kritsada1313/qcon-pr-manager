@@ -1,5 +1,5 @@
 import * as XLSX from 'xlsx';
-import { formatThaiDate, todayISO } from './utils.js';
+import { formatThaiDate, formatThaiDateTime, todayISO } from './utils.js';
 
 export function exportHistoryToExcel(prs) {
   const summaryRows = prs.map((pr, idx) => {
@@ -18,6 +18,9 @@ export function exportHistoryToExcel(prs) {
       'วันที่เปิด PR': formatThaiDate(pr.pr_date),
       'วันที่ต้องการ': formatThaiDate(pr.required_date),
       'สถานะ': pr.status === 'closed' ? 'ปิดงานแล้ว' : pr.status === 'cancelled' ? 'ยกเลิก' : 'รอรับของ/งาน',
+      'สถานะอนุมัติ': pr.approval_status === 'approved' ? 'อนุมัติแล้ว' : 'รออนุมัติ',
+      'อีเมลผู้อนุมัติ': pr.approved_by_email || '',
+      'วันเวลาที่อนุมัติ': pr.approved_at ? formatThaiDateTime(pr.approved_at) : '',
       'ผู้เสนอซื้อ': pr.requester || '',
       'หน่วยงาน': pr.department || '',
       'Purch Group': pr.purch_group || '',
@@ -92,7 +95,7 @@ export function exportHistoryToExcel(prs) {
 
 export function exportHistoryToCSV(prs) {
   const headers = [
-    'PR No', 'PO No', 'วันที่เปิด PR', 'วันที่ต้องการ', 'สถานะ', 'ผู้เสนอซื้อ',
+    'PR No', 'PO No', 'วันที่เปิด PR', 'วันที่ต้องการ', 'สถานะ', 'สถานะอนุมัติ', 'อีเมลผู้อนุมัติ', 'วันเวลาที่อนุมัติ', 'ผู้เสนอซื้อ',
     'หน่วยงาน', 'Purch Group', 'โรงงาน', 'พื้นที่', 'Job No',
     'ทรัพย์สิน/เครื่องจักร', 'วัตถุประสงค์', 'Cost Center', 'I/O No',
     'GL Account', 'ราคาตั้งต้น', 'ราคาท้ายสุด/จ่ายจริง', 'ส่วนต่าง', 'วันรับจริง'
@@ -110,6 +113,9 @@ export function exportHistoryToCSV(prs) {
       formatThaiDate(pr.pr_date),
       formatThaiDate(pr.required_date),
       pr.status === 'closed' ? 'ปิดงานแล้ว' : 'รอรับของ/งาน',
+      pr.approval_status === 'approved' ? 'อนุมัติแล้ว' : 'รออนุมัติ',
+      pr.approved_by_email || '',
+      pr.approved_at ? formatThaiDateTime(pr.approved_at) : '',
       pr.requester || '',
       pr.department || '',
       pr.purch_group || '',

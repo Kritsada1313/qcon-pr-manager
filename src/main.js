@@ -17,6 +17,7 @@ import {
   todayISO,
   addDaysISO,
   formatThaiDate,
+  formatThaiDateTime,
   formatThaiMonth,
   getWeekKey,
   isOverdue,
@@ -42,7 +43,8 @@ const MASTER_TYPES = [
   { key: 'gl_account', label: 'GL Account', codePh: 'เช่น 521999', labelPh: 'เช่น 521999 (อะไหล่)' },
   { key: 'department', label: 'หน่วยงาน', codePh: 'ชื่อหน่วยงาน', labelPh: 'ชื่อหน่วยงาน' },
   { key: 'category', label: 'ประเภทงาน/สินค้า', codePh: 'ชื่อประเภท', labelPh: 'ชื่อประเภท' },
-  { key: 'unit', label: 'หน่วยนับ', codePh: 'เช่น SET', labelPh: 'เช่น SET' }
+  { key: 'unit', label: 'หน่วยนับ', codePh: 'เช่น SET', labelPh: 'เช่น SET' },
+  { key: 'approver_email', label: 'ผู้อนุมัติ (อีเมล)', codePh: 'เช่น manager@company.com', labelPh: 'เช่น ผู้จัดการฝ่าย (สมชาย)' }
 ];
 
 const state = {
@@ -72,7 +74,8 @@ const state = {
     requester: 'all',
     plant: 'all',
     costCenter: 'all',
-    status: 'all'
+    status: 'all',
+    approval: 'all'
   },
   inlinePoEditId: null,
 
@@ -121,6 +124,28 @@ function getPrPhotos(pr) {
 
 function getPrQuotations(pr) {
   return (pr?.pr_attachments || []).filter((a) => a.attachment_type !== 'photo');
+}
+
+function isApproved(pr) {
+  return pr?.approval_status === 'approved';
+}
+
+function getActiveApprovers() {
+  return state.masterData.filter(
+    (m) => m.data_type === 'approver_email' && m.is_active
+  );
+}
+
+function getCurrentUserApprover() {
+  const email = (state.user?.email || '').trim().toLowerCase();
+  if (!email) return null;
+  return getActiveApprovers().find(
+    (m) => (m.code || '').trim().toLowerCase() === email
+  ) || null;
+}
+
+function isCurrentUserApprover() {
+  return Boolean(getCurrentUserApprover());
 }
 
 async function ensurePhotoUrlsLoaded(photos = []) {
@@ -1082,7 +1107,7 @@ function renderFormTab() {
 // History Tab (with Inline PO No. & Final Price editing!)
 // ============================================================================
 function getFilteredHistoryPrs() {
-  const { search, requester, plant, costCenter, status } = state.histFilter;
+  const { search, requester, plant, costCenter, status, approval } = state.histFilter;
   const q = search.trim().toLowerCase();
 
   return state.prs.filter((pr) => {
@@ -1092,11 +1117,14 @@ function getFilteredHistoryPrs() {
     if (status === 'open' && pr.status !== 'open') return false;
     if (status === 'closed' && pr.status !== 'closed') return false;
     if (status === 'overdue' && !isOverdue(pr)) return false;
+    if (approval === 'approved' && !isApproved(pr)) return false;
+    if (approval === 'pending' && isApproved(pr)) return false;
 
     if (q) {
       const hay = [
         pr.pr_no, pr.po_no, pr.job_no, pr.plant, pr.area, pr.asset_name,
         pr.objective, pr.cost_center, pr.io_no, pr.requester, pr.remarks,
+        pr.approved_by_email, pr.approved_by_name,
         ...(pr.pr_items || []).map((i) => `${i.description} ${i.specification} ${i.part_no}`)
       ].join(' ').toLowerCase();
       if (!hay.includes(q)) return false;
@@ -1110,14 +1138,31 @@ function renderHistoryTab() {
   const requesters = Array.from(new Set([...getMasterList('requester', false).map((m) => m.code), ...state.prs.map((p) => p.requester).filter(Boolean)]));
   const plants = Array.from(new Set([...getMasterList('plant', false).map((m) => m.code), ...state.prs.map((p) => p.plant).filter(Boolean)]));
   const ccs = Array.from(new Set([...getMasterList('cost_center', false).map((m) => m.code), ...state.prs.map((p) => p.cost_center).filter(Boolean)]));
+  const activeApprovers = getActiveApprovers();
+  const canApprove = isCurrentUserApprover();
+  const approverEmailsHint = activeApprovers.map((a) => a.code).join(', ');
 
   return `
     <div class="space-y-4">
+      ${activeApprovers.length === 0 ? `
+        <div class="bg-amber-50 border border-amber-300 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+          <div>
+            <strong>⚠️ ยังไม่ได้กำหนดอีเมลผู้อนุมัติ:</strong> เพื่อเปิดใช้งานปุ่ม <strong>อนุมัติใบ PR</strong> กรุณาเพิ่มอีเมลผู้ที่มีสิทธิ์กดอนุมัติในหน้าตั้งค่าก่อน
+          </div>
+          <button type="button" id="btn-goto-approver-settings" class="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold shadow-sm">
+            ⚙️ ไปตั้งค่าอีเมลผู้อนุมัติ
+          </button>
+        </div>
+      ` : ''}
+
       <div class="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="text-base font-bold text-slate-900">ประวัติใบ PR ทั้งหมด (${list.length} รายการ)</h2>
-            <p class="text-xs text-slate-500">คลิกที่ช่อง <strong>เลขที่ PO</strong> หรือ <strong>ราคาท้ายสุด</strong> เพื่อกรอก/แก้ไขด่วนได้ทันทีในตาราง — กราฟจ่ายจริงในหน้า Dashboard จะอัปเดตตามราคาท้ายสุดทันที</p>
+            <p class="text-xs text-slate-500">
+              คลิกช่อง <strong>เลขที่ PO / ราคาท้ายสุด</strong> เพื่อแก้ไขด่วน • ปุ่ม <strong>อนุมัติ</strong> จำกัดสิทธิ์เฉพาะอีเมลผู้อนุมัติที่กำหนดใน Settings
+              ${canApprove ? `<span class="ml-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-bold">✓ บัญชีของคุณมีสิทธิ์อนุมัติ</span>` : ''}
+            </p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <button id="btn-export-xlsx" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm">
@@ -1129,9 +1174,9 @@ function renderHistoryTab() {
           </div>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
           <input type="text" id="hist-search" value="${esc(state.histFilter.search)}"
-            placeholder="🔍 ค้นหา PR, PO, รายการ, Job, เครื่องจักร, I/O..."
+            placeholder="🔍 ค้นหา PR, PO, รายการ, อีเมลผู้อนุมัติ..."
             class="px-3 py-2 rounded-xl border border-slate-300 text-sm" />
           <select id="hist-requester" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">
             <option value="all">ผู้เปิด PR ทั้งหมด</option>
@@ -1145,8 +1190,13 @@ function renderHistoryTab() {
             <option value="all">Cost Center ทั้งหมด</option>
             ${ccs.map((c) => `<option value="${esc(c)}" ${state.histFilter.costCenter === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
           </select>
+          <select id="hist-approval" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+            <option value="all" ${state.histFilter.approval === 'all' ? 'selected' : ''}>ทุกสถานะอนุมัติ</option>
+            <option value="pending" ${state.histFilter.approval === 'pending' ? 'selected' : ''}>⏳ รออนุมัติ</option>
+            <option value="approved" ${state.histFilter.approval === 'approved' ? 'selected' : ''}>✓ อนุมัติแล้ว</option>
+          </select>
           <select id="hist-status" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">
-            <option value="all" ${state.histFilter.status === 'all' ? 'selected' : ''}>ทุกสถานะ</option>
+            <option value="all" ${state.histFilter.status === 'all' ? 'selected' : ''}>ทุกสถานะรับของ</option>
             <option value="open" ${state.histFilter.status === 'open' ? 'selected' : ''}>รอรับของ/งาน</option>
             <option value="overdue" ${state.histFilter.status === 'overdue' ? 'selected' : ''}>เลยกำหนดรับของ</option>
             <option value="closed" ${state.histFilter.status === 'closed' ? 'selected' : ''}>ปิดงานแล้ว</option>
@@ -1160,6 +1210,7 @@ function renderHistoryTab() {
             <thead class="bg-slate-50 text-slate-600 text-xs uppercase border-b">
               <tr>
                 <th class="py-3 px-3">เลขที่ PR / วันที่</th>
+                <th class="py-3 px-3">การอนุมัติ / อีเมลผู้อนุมัติ</th>
                 <th class="py-3 px-3">เลขที่ PO</th>
                 <th class="py-3 px-3">โรงงาน / เครื่องจักร</th>
                 <th class="py-3 px-3">วัตถุประสงค์ / รายการ</th>
@@ -1173,9 +1224,10 @@ function renderHistoryTab() {
             </thead>
             <tbody class="divide-y divide-slate-100">
               ${list.length === 0
-                ? `<tr><td colspan="10" class="py-12 text-center text-slate-400">ไม่พบข้อมูลที่ตรงกับเงื่อนไข</td></tr>`
+                ? `<tr><td colspan="11" class="py-12 text-center text-slate-400">ไม่พบข้อมูลที่ตรงกับเงื่อนไข</td></tr>`
                 : list.map((pr) => {
                     const late = isOverdue(pr);
+                    const approved = isApproved(pr);
                     const quoteCount = getPrQuotations(pr).length;
                     const photoCount = getPrPhotos(pr).length;
                     const isInlineEdit = state.inlinePoEditId === pr.id;
@@ -1192,6 +1244,31 @@ function renderHistoryTab() {
                           </div>
                         </td>
 
+                        <!-- Approval Column (Restricted to authorized approver emails + displays approver email) -->
+                        <td class="py-3 px-3 whitespace-nowrap" onclick="event.stopPropagation()">
+                          ${approved
+                            ? `
+                              <div class="flex flex-col gap-0.5">
+                                <div class="flex items-center gap-1.5">
+                                  <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-bold">✓ อนุมัติแล้ว</span>
+                                  ${canApprove ? `<button type="button" data-unapprove-pr="${pr.id}" class="text-[10px] text-slate-400 hover:text-rose-600 underline" title="ยกเลิกการอนุมัติ">ยกเลิก</button>` : ''}
+                                </div>
+                                <div class="text-[11px] font-mono text-slate-700 font-semibold" title="อีเมลผู้อนุมัติ">${esc(pr.approved_by_email || '-')}</div>
+                                ${pr.approved_at ? `<div class="text-[10px] text-slate-400">${formatThaiDateTime(pr.approved_at)}</div>` : ''}
+                              </div>`
+                            : canApprove
+                              ? `
+                                <button type="button" data-approve-pr="${pr.id}"
+                                  class="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm transition inline-flex items-center gap-1">
+                                  ✓ อนุมัติ
+                                </button>`
+                              : `
+                                <div class="flex flex-col gap-0.5" title="${approverEmailsHint ? `เฉพาะผู้อนุมัติ: ${esc(approverEmailsHint)}` : 'ยังไม่ได้ตั้งค่าอีเมลผู้อนุมัติในหน้า Settings'}">
+                                  <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[11px] font-bold w-fit">⏳ รออนุมัติ</span>
+                                  <span class="text-[10px] text-slate-400">🔒 เฉพาะผู้อนุมัติ</span>
+                                </div>`}
+                        </td>
+
                         <!-- PO No. Column (Inline Editable) -->
                         <td class="py-3 px-3 whitespace-nowrap" onclick="event.stopPropagation()">
                           ${isInlineEdit
@@ -1206,7 +1283,7 @@ function renderHistoryTab() {
                           <div class="font-semibold text-slate-800">${esc(pr.plant || '-')} ${pr.area ? `<span class="text-xs text-slate-400">(${esc(pr.area)})</span>` : ''}</div>
                           <div class="text-xs text-slate-500">${esc(pr.asset_name || '-')}</div>
                         </td>
-                        <td class="py-3 px-3 max-w-[220px]">
+                        <td class="py-3 px-3 max-w-[200px]">
                           <div class="font-medium text-slate-800 truncate">${esc(pr.objective || pr.pr_items?.[0]?.description || '-')}</div>
                           <div class="text-xs text-slate-400">Job: ${esc(pr.job_no || '-')} • ${(pr.pr_items || []).length} รายการ</div>
                         </td>
@@ -1374,9 +1451,20 @@ function renderSettingsTab() {
 
         <!-- Management Panel -->
         <div class="lg:col-span-3 bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-4">
-          <div>
-            <h3 class="text-base font-bold text-slate-900">จัดการ: ${esc(currentMeta.label)}</h3>
-            <p class="text-xs text-slate-500">แนะนำให้ใช้ปุ่ม "ปิดใช้งาน" (Soft Delete) แทนการลบถาวร เพื่อให้ใบ PR เก่าในประวัติยังคงแสดงผลและกรองข้อมูลได้ปกติ</p>
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 class="text-base font-bold text-slate-900">จัดการ: ${esc(currentMeta.label)}</h3>
+              <p class="text-xs text-slate-500">
+                ${state.settingsType === 'approver_email'
+                  ? 'กำหนดอีเมลบัญชีที่ได้รับอนุญาตให้กดปุ่ม "✓ อนุมัติ" ใบ PR (ตรวจสอบสิทธิ์ทั้งหน้าเว็บและระดับฐานข้อมูล Supabase)'
+                  : 'แนะนำให้ใช้ปุ่ม "ปิดใช้งาน" (Soft Delete) แทนการลบถาวร เพื่อให้ใบ PR เก่าในประวัติยังคงแสดงผลและกรองข้อมูลได้ปกติ'}
+              </p>
+            </div>
+            ${state.settingsType === 'approver_email' && state.user?.email ? `
+              <button type="button" id="btn-fill-my-email" class="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold">
+                + ใช้อีเมลของฉัน (${esc(state.user.email)})
+              </button>
+            ` : ''}
           </div>
 
           <form id="settings-add-form" class="grid grid-cols-1 md:grid-cols-12 gap-2.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200">
@@ -1445,6 +1533,8 @@ function renderDetailModal() {
   if (!pr) return '';
 
   const late = isOverdue(pr);
+  const approved = isApproved(pr);
+  const canApprove = isCurrentUserApprover();
   const hasAct = hasActualCost(pr);
   const diff = hasAct ? getActualCost(pr) - (Number(pr.estimated_total) || 0) : null;
   const photos = getPrPhotos(pr);
@@ -1459,6 +1549,9 @@ function renderDetailModal() {
             <div class="flex items-center gap-2 flex-wrap">
               <h3 class="text-lg font-bold text-slate-900">${esc(pr.pr_no)}</h3>
               ${pr.po_no ? `<span class="px-2.5 py-0.5 rounded-full text-xs font-mono font-bold bg-indigo-100 text-indigo-800">PO: ${esc(pr.po_no)}</span>` : ''}
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-bold ${approved ? 'bg-blue-100 text-blue-800' : 'bg-slate-200 text-slate-700'}">
+                ${approved ? '✓ อนุมัติแล้ว' : '⏳ รออนุมัติ'}
+              </span>
               <span class="px-2.5 py-0.5 rounded-full text-xs font-bold ${pr.status === 'closed' ? 'bg-emerald-100 text-emerald-700' : late ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-800'}">
                 ${pr.status === 'closed' ? 'ปิดงานแล้ว' : late ? 'เลยกำหนดรับของ' : 'รอรับของ/งาน'}
               </span>
@@ -1470,6 +1563,26 @@ function renderDetailModal() {
 
         <!-- Body -->
         <div class="p-6 overflow-y-auto space-y-5 text-sm">
+          <!-- Approval Info Banner -->
+          <div class="${approved ? 'bg-blue-50 border-blue-200' : 'bg-slate-50 border-slate-200'} border rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            ${approved ? `
+              <div class="space-y-0.5">
+                <div class="font-bold text-blue-900">✓ อนุมัติใบ PR แล้ว</div>
+                <div class="text-slate-700">
+                  อีเมลผู้อนุมัติ: <span class="font-mono font-bold text-blue-800">${esc(pr.approved_by_email || '-')}</span>
+                  ${pr.approved_by_name && pr.approved_by_name !== pr.approved_by_email ? ` (${esc(pr.approved_by_name)})` : ''}
+                  ${pr.approved_at ? ` • เมื่อ ${formatThaiDateTime(pr.approved_at)}` : ''}
+                </div>
+              </div>
+              ${canApprove ? `<button type="button" data-unapprove-pr="${pr.id}" class="px-3 py-1.5 rounded-lg bg-white border border-rose-200 hover:bg-rose-50 text-rose-600 font-bold">ยกเลิกอนุมัติ</button>` : ''}
+            ` : `
+              <div class="text-slate-600">
+                <span class="font-bold text-slate-800">⏳ สถานะการอนุมัติ: รออนุมัติ</span>
+                ${!canApprove ? `<span class="ml-2 text-slate-400">(🔒 เฉพาะอีเมลผู้อนุมัติที่กำหนดใน Settings)</span>` : ''}
+              </div>
+              ${canApprove ? `<button type="button" data-approve-pr="${pr.id}" class="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold shadow-sm">✓ กดอนุมัติใบ PR นี้</button>` : ''}
+            `}
+          </div>
           <div class="grid grid-cols-2 md:grid-cols-4 gap-3 bg-slate-50 p-4 rounded-xl border border-slate-200 text-xs">
             <div><span class="text-slate-400 block">หน่วยงาน</span><span class="font-bold text-slate-800">${esc(pr.department || '-')}</span></div>
             <div><span class="text-slate-400 block">Purch Group</span><span class="font-bold text-slate-800">${esc(pr.purch_group || '-')}</span></div>
@@ -1768,6 +1881,7 @@ function renderApp() {
             <button id="btn-refresh-data" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-xs text-slate-600" title="รีเฟรชข้อมูล">
               ${state.loading ? '⏳' : '🔄'}
             </button>
+            ${isCurrentUserApprover() ? `<span class="hidden md:inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-[11px] font-bold">✓ ผู้อนุมัติ</span>` : ''}
             <span class="hidden sm:inline text-xs text-slate-500 max-w-[160px] truncate">${esc(state.user.email)}</span>
             <button id="btn-logout" class="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-rose-50 hover:text-rose-600 text-xs font-semibold text-slate-700">
               ออกจากระบบ
@@ -1883,7 +1997,19 @@ function bindGlobalEvents() {
   document.getElementById('hist-requester')?.addEventListener('change', (e) => { state.histFilter.requester = e.target.value; renderApp(); });
   document.getElementById('hist-plant')?.addEventListener('change', (e) => { state.histFilter.plant = e.target.value; renderApp(); });
   document.getElementById('hist-cc')?.addEventListener('change', (e) => { state.histFilter.costCenter = e.target.value; renderApp(); });
+  document.getElementById('hist-approval')?.addEventListener('change', (e) => { state.histFilter.approval = e.target.value; renderApp(); });
   document.getElementById('hist-status')?.addEventListener('change', (e) => { state.histFilter.status = e.target.value; renderApp(); });
+  document.getElementById('btn-goto-approver-settings')?.addEventListener('click', () => {
+    state.settingsType = 'approver_email';
+    state.activeTab = 'settings';
+    renderApp();
+  });
+  document.querySelectorAll('[data-approve-pr]').forEach((btn) => {
+    btn.addEventListener('click', () => handleApprovePR(btn.dataset.approvePr));
+  });
+  document.querySelectorAll('[data-unapprove-pr]').forEach((btn) => {
+    btn.addEventListener('click', () => handleUnapprovePR(btn.dataset.unapprovePr));
+  });
 
   document.getElementById('btn-export-xlsx')?.addEventListener('click', () => {
     exportHistoryToExcel(getFilteredHistoryPrs());
@@ -2573,6 +2699,59 @@ function startEditPR(prId) {
   if (photos.length > 0) ensurePhotoUrlsLoaded(photos);
 }
 
+async function handleApprovePR(prId) {
+  const pr = state.prs.find((p) => p.id === prId);
+  if (!pr) return;
+  const approverRec = getCurrentUserApprover();
+  if (!approverRec) {
+    showToast('บัญชีของคุณไม่มีสิทธิ์อนุมัติใบ PR (กรุณาตรวจสอบอีเมลในหน้าตั้งค่า)', 'error');
+    return;
+  }
+  if (!confirm(`ยืนยันการอนุมัติใบ PR ${pr.pr_no}\nโดยอีเมล: ${state.user.email} ?`)) return;
+  try {
+    const { error } = await supabase
+      .from('purchase_requests')
+      .update({
+        approval_status: 'approved',
+        approved_by_email: (state.user.email || '').trim().toLowerCase(),
+        approved_by_name: approverRec.label || state.user.email,
+        approved_at: new Date().toISOString()
+      })
+      .eq('id', prId);
+    if (error) throw error;
+    showToast(`อนุมัติใบ PR ${pr.pr_no} เรียบร้อยแล้ว (${state.user.email})`, 'success');
+    await loadAllData();
+  } catch (err) {
+    showToast(`อนุมัติไม่สำเร็จ: ${err.message}`, 'error');
+  }
+}
+
+async function handleUnapprovePR(prId) {
+  const pr = state.prs.find((p) => p.id === prId);
+  if (!pr) return;
+  if (!isCurrentUserApprover()) {
+    showToast('บัญชีของคุณไม่มีสิทธิ์ยกเลิกการอนุมัติ', 'error');
+    return;
+  }
+  if (!confirm(`ยืนยันยกเลิกการอนุมัติใบ PR ${pr.pr_no} กลับเป็นสถานะ "รออนุมัติ"?`)) return;
+  try {
+    const { error } = await supabase
+      .from('purchase_requests')
+      .update({
+        approval_status: 'pending',
+        approved_by_email: null,
+        approved_by_name: null,
+        approved_at: null
+      })
+      .eq('id', prId);
+    if (error) throw error;
+    showToast(`ยกเลิกอนุมัติใบ PR ${pr.pr_no} เรียบร้อยแล้ว`, 'info');
+    await loadAllData();
+  } catch (err) {
+    showToast(`ยกเลิกอนุมัติไม่สำเร็จ: ${err.message}`, 'error');
+  }
+}
+
 async function handleDeletePR(prId) {
   const pr = state.prs.find((p) => p.id === prId);
   if (!pr) return;
@@ -2778,9 +2957,24 @@ function bindSettingsEvents() {
     });
   });
 
+  document.getElementById('btn-fill-my-email')?.addEventListener('click', () => {
+    const codeInp = document.getElementById('md-code');
+    if (codeInp && state.user?.email) {
+      codeInp.value = state.user.email.trim().toLowerCase();
+      document.getElementById('md-label')?.focus();
+    }
+  });
+
   document.getElementById('settings-add-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const code = document.getElementById('md-code').value.trim();
+    let code = document.getElementById('md-code').value.trim();
+    if (state.settingsType === 'approver_email') {
+      code = code.toLowerCase();
+      if (!code.includes('@')) {
+        showToast('กรุณากรอกรูปแบบอีเมลให้ถูกต้อง (เช่น manager@company.com)', 'warning');
+        return;
+      }
+    }
     const label = document.getElementById('md-label').value.trim() || code;
     const defaultCc = document.getElementById('md-default-cc')?.value.trim() || '';
     const meta = state.settingsType === 'plant' && defaultCc ? { default_cost_center: defaultCc } : {};
