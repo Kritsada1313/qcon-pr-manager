@@ -1,0 +1,131 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    font-family: 'Sarabun', ui-sans-serif, system-ui, sans-serif;
+  }
+}
+
+.dup-highlight {
+  @apply ring-2 ring-amber-400 bg-amber-50/70 border-amber-400 transition-all;
+}
+
+.ai-highlight {
+  @apply ring-2 ring-violet-400 bg-violet-50/60 border-violet-300 transition-all;
+}
+
+/* A4 Print Sheet Styling — Full Page Fit */
+.a4-sheet {
+  width: 210mm;
+  min-height: 297mm;
+  background: #ffffff;
+  margin: 0 auto;
+  padding: 8mm 7mm;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.12);
+  color: #000;
+  font-size: 11px;
+  line-height: 1.35;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.a4-sheet.a4-multipage {
+  min-height: 297mm;
+  height: auto;
+}
+
+.a4-items-wrap {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 5px;
+}
+
+.a4-items-table {
+  width: 100%;
+  height: 100%;
+  border-collapse: collapse;
+}
+
+.a4-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.a4-table th,
+.a4-table td,
+.a4-items-table th,
+.a4-items-table td {
+  border: 1px solid #0f172a;
+  padding: 3px 5px;
+  vertical-align: middle;
+}
+
+.a4-items-table tbody td {
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.a4-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  border: 1px solid #000;
+  font-size: 10px;
+  font-weight: 700;
+  margin-right: 4px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 6mm 5mm;
+  }
+
+  html,
+  body,
+  #app {
+    background: #fff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    height: auto !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-reset-container {
+    max-width: none !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+
+  .a4-sheet {
+    box-shadow: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    height: 284mm !important;
+    min-height: 284mm !important;
+    display: flex !important;
+    flex-direction: column !important;
+  }
+
+  .a4-sheet.a4-multipage {
+    height: auto !important;
+    min-height: 284mm !important;
+  }
+}
