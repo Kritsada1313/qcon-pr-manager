@@ -37,7 +37,8 @@
   height: auto;
 }
 
-.a4-photo-sheet {
+.a4-photo-sheet,
+.a4-attachment-sheet {
   width: 210mm;
   min-height: 297mm;
   background: #ffffff;
@@ -48,6 +49,25 @@
   font-size: 11px;
   line-height: 1.35;
   box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+}
+
+.a4-attachment-frame {
+  flex: 1 1 auto;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 2mm;
+}
+
+.a4-attachment-frame img {
+  max-width: 100%;
+  max-height: 256mm;
+  object-fit: contain;
 }
 
 .a4-photo-card {
@@ -183,5 +203,25 @@
     min-height: auto !important;
     page-break-before: always;
     break-before: page;
+  }
+
+  .a4-attachment-sheet {
+    box-shadow: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    height: 284mm !important;
+    min-height: 284mm !important;
+    page-break-before: always;
+    break-before: page;
+  }
+
+  .a4-attachment-frame {
+    border: none !important;
+    padding: 0 !important;
+  }
+
+  .a4-attachment-frame img {
+    max-height: 266mm !important;
   }
 }

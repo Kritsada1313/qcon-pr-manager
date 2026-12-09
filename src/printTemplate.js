@@ -4,6 +4,12 @@ function chk(cond) {
   return `<span class="a4-check">${cond ? '✓' : '&nbsp;'}</span>`;
 }
 
+function isPdfAttachment(att) {
+  const mime = (att?.mime_type || '').toLowerCase();
+  const name = (att?.file_name || '').toLowerCase();
+  return mime.includes('pdf') || name.endsWith('.pdf');
+}
+
 export function renderPrintSheetHTML(pr, masterData = [], options = {}) {
   if (!pr) {
     return `<div class="text-center py-16 text-slate-400">กรุณาเลือกใบ PR เพื่อดูตัวอย่างเอกสาร</div>`;
@@ -11,9 +17,15 @@ export function renderPrintSheetHTML(pr, masterData = [], options = {}) {
 
   const {
     signedUrls = {},
+    pdfPagesCache = {},
+    printMode = 'with_attachments', // 'pr_only' | 'with_attachments'
     includePhotos = true,
+    includeFiles = true,
     photoCols = 2
   } = options;
+
+  const showPhotos = printMode === 'with_attachments' && includePhotos;
+  const showFiles = printMode === 'with_attachments' && includeFiles;
 
   const purchGroups = masterData.filter((m) => m.data_type === 'purch_group');
   const pgList = purchGroups.length
@@ -61,18 +73,23 @@ export function renderPrintSheetHTML(pr, masterData = [], options = {}) {
   const pg = (pr.purch_group || '').trim();
   const areaText = [pr.plant, pr.area].filter(Boolean).join(' / ');
 
-  const photos = (pr.pr_attachments || []).filter((a) => a.attachment_type === 'photo');
+  const allAtts = pr.pr_attachments || [];
+  const photos = allAtts.filter((a) => a.attachment_type === 'photo');
+  const fileAtts = allAtts.filter((a) => a.attachment_type === 'file');
+  const linkAtts = allAtts.filter((a) => a.attachment_type === 'link');
+
   const colClass = Number(photoCols) === 3 ? 'grid-cols-3' : 'grid-cols-2';
   const frameClass = Number(photoCols) === 3 ? 'cols-3' : 'cols-2';
 
-  const photoSectionHtml = includePhotos && photos.length > 0
+  // Appendix 1: Supporting Photos
+  const photoSectionHtml = showPhotos && photos.length > 0
     ? `
       <div class="a4-photo-sheet">
-        <!-- Photo Appendix Header -->
         <div class="flex items-start justify-between border-b-2 border-slate-900 pb-1.5 mb-2">
-          <div class="text-[10px] text-slate-700 w-40">
+          <div class="text-[10px] text-slate-700 w-44">
             <div>เอกสารแนบ (ภาพประกอบ)</div>
             <div class="font-bold text-slate-900 text-[11px] mt-0.5">PR No: ${esc(pr.pr_no)}</div>
+            ${pr.sap_pr_no ? `<div class="text-[10px] font-semibold text-slate-700">PR SAP: ${esc(pr.sap_pr_no)}</div>` : ''}
             ${pr.po_no ? `<div class="text-[10px] text-slate-700">PO No: ${esc(pr.po_no)}</div>` : ''}
           </div>
           <div class="text-center flex-1">
@@ -85,7 +102,6 @@ export function renderPrintSheetHTML(pr, masterData = [], options = {}) {
           </div>
         </div>
 
-        <!-- Reference Info Bar -->
         <table class="a4-table mb-3 text-[10.5px]">
           <tr class="bg-slate-50">
             <td class="w-1/3"><span class="font-bold">โรงงาน / พื้นที่ :</span> ${esc(areaText || '-')}</td>
@@ -97,7 +113,6 @@ export function renderPrintSheetHTML(pr, masterData = [], options = {}) {
           </tr>
         </table>
 
-        <!-- Photos Grid -->
         <div class="grid ${colClass} gap-3">
           ${photos.map((ph, idx) => {
             const imgUrl = ph._previewUrl || (ph.storage_path ? signedUrls[ph.storage_path] : '') || '';
@@ -120,13 +135,118 @@ export function renderPrintSheetHTML(pr, masterData = [], options = {}) {
     `
     : '';
 
+  // Appendix 2: Quotation & File Attachments (Images + Rendered PDF Pages + External Links)
+  let filesSectionHtml = '';
+  if (showFiles && (fileAtts.length > 0 || linkAtts.length > 0)) {
+    const refMeta = [
+      `PR: ${pr.pr_no}`,
+      pr.sap_pr_no ? `PR SAP: ${pr.sap_pr_no}` : '',
+      pr.po_no ? `PO: ${pr.po_no}` : ''
+    ].filter(Boolean).join(' | ');
+
+    fileAtts.forEach((att, fileIdx) => {
+      if (isPdfAttachment(att)) {
+        const cacheEntry = att.storage_path ? pdfPagesCache[att.storage_path] : null;
+        if (cacheEntry?.status === 'done' && Array.isArray(cacheEntry.pages) && cacheEntry.pages.length > 0) {
+          cacheEntry.pages.forEach((dataUrl, pageIdx) => {
+            filesSectionHtml += `
+              <div class="a4-attachment-sheet">
+                <div class="flex items-center justify-between border-b border-slate-800 pb-1 mb-2 text-[10px] shrink-0">
+                  <div class="font-bold text-slate-900 truncate max-w-[65%]">เอกสารแนบ #${fileIdx + 1}: ${esc(att.file_name)} (หน้า ${pageIdx + 1}/${cacheEntry.totalPages})</div>
+                  <div class="text-slate-600 font-mono">${esc(refMeta)}</div>
+                </div>
+                <div class="a4-attachment-frame">
+                  <img src="${dataUrl}" alt="${esc(att.file_name)} หน้า ${pageIdx + 1}" />
+                </div>
+              </div>
+            `;
+          });
+        } else if (cacheEntry?.status === 'error') {
+          filesSectionHtml += `
+            <div class="a4-attachment-sheet">
+              <div class="flex items-center justify-between border-b border-slate-800 pb-1 mb-3 text-[10px]">
+                <div class="font-bold text-slate-900">เอกสารแนบ #${fileIdx + 1}: ${esc(att.file_name)}</div>
+                <div class="text-slate-600 font-mono">${esc(refMeta)}</div>
+              </div>
+              <div class="border border-dashed border-amber-400 bg-amber-50 rounded-lg p-6 text-center text-xs text-amber-900">
+                ไม่สามารถแปลงหน้า PDF เพื่อพิมพ์อัตโนมัติได้ (${esc(cacheEntry.error || 'ไฟล์อาจติดรหัสผ่าน')})<br/>
+                กรุณาเปิดไฟล์ต้นฉบับจากหน้าต่างรายละเอียดเพื่อสั่งพิมพ์แยก
+              </div>
+            </div>
+          `;
+        } else {
+          filesSectionHtml += `
+            <div class="a4-attachment-sheet">
+              <div class="flex items-center justify-between border-b border-slate-800 pb-1 mb-3 text-[10px]">
+                <div class="font-bold text-slate-900">เอกสารแนบ #${fileIdx + 1}: ${esc(att.file_name)}</div>
+                <div class="text-slate-600 font-mono">${esc(refMeta)}</div>
+              </div>
+              <div class="flex-1 flex items-center justify-center text-slate-400 text-xs">
+                ⏳ กำลังเตรียมหน้าเอกสาร PDF สำหรับการพิมพ์...
+              </div>
+            </div>
+          `;
+        }
+      } else {
+        const imgUrl = att._previewUrl || (att.storage_path ? signedUrls[att.storage_path] : '') || '';
+        filesSectionHtml += `
+          <div class="a4-attachment-sheet">
+            <div class="flex items-center justify-between border-b border-slate-800 pb-1 mb-2 text-[10px] shrink-0">
+              <div class="font-bold text-slate-900 truncate max-w-[65%]">เอกสารแนบ #${fileIdx + 1}: ${esc(att.file_name)}</div>
+              <div class="text-slate-600 font-mono">${esc(refMeta)}</div>
+            </div>
+            <div class="a4-attachment-frame">
+              ${imgUrl
+                ? `<img src="${esc(imgUrl)}" alt="${esc(att.file_name)}" />`
+                : `<div class="text-slate-400 text-xs">⏳ กำลังโหลดไฟล์แนบ...</div>`}
+            </div>
+          </div>
+        `;
+      }
+    });
+
+    if (linkAtts.length > 0) {
+      filesSectionHtml += `
+        <div class="a4-photo-sheet">
+          <div class="flex items-center justify-between border-b-2 border-slate-900 pb-1.5 mb-3">
+            <div class="text-[14px] font-bold">รายการลิงก์เอกสารแนบภายนอก (External Attachments)</div>
+            <div class="text-[10px] font-mono text-slate-600">${esc(refMeta)}</div>
+          </div>
+          <table class="a4-table text-[10.5px]">
+            <thead>
+              <tr class="bg-slate-100 font-bold text-center">
+                <th class="w-12">ลำดับ</th>
+                <th class="w-1/3">ชื่อเอกสาร</th>
+                <th>ลิงก์อ้างอิง (URL)</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${linkAtts.map((lk, i) => `
+                <tr>
+                  <td class="text-center">${i + 1}</td>
+                  <td class="font-semibold">${esc(lk.file_name)}</td>
+                  <td class="break-all font-mono text-[9.5px]">${esc(lk.external_url || '')}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+  }
+
+  const remarkHints = [];
+  if (showPhotos && photos.length > 0) remarkHints.push(`ภาพประกอบ ${photos.length} รูป`);
+  if (showFiles && (fileAtts.length + linkAtts.length) > 0) remarkHints.push(`ไฟล์แนบ ${fileAtts.length + linkAtts.length} รายการ`);
+
   return `
     <div class="a4-sheet ${isMultiPage ? 'a4-multipage' : ''}">
       <!-- Header -->
       <div class="flex items-start justify-between border-b-2 border-slate-900 pb-1.5 mb-1.5 shrink-0">
-        <div class="text-[10px] text-slate-700 w-40">
+        <div class="text-[10px] text-slate-700 w-44">
           <div>Rev.1 (2/05/66)</div>
           <div class="font-bold text-slate-900 text-[11px] mt-0.5">PR No: ${esc(pr.pr_no)}</div>
+          ${pr.sap_pr_no ? `<div class="text-[10px] font-semibold text-slate-800">PR SAP: ${esc(pr.sap_pr_no)}</div>` : ''}
           ${pr.po_no ? `<div class="text-[10px] font-semibold text-slate-700">PO No: ${esc(pr.po_no)}</div>` : ''}
         </div>
         <div class="text-center flex-1">
@@ -276,12 +396,13 @@ export function renderPrintSheetHTML(pr, masterData = [], options = {}) {
             </div>
           </td>
           <td class="w-[52%] align-top p-2">
-            <div class="font-bold mb-1">หมายเหตุ : ${photos.length > 0 && includePhotos ? `<span class="font-normal text-[9.5px] text-slate-600">(มีภาพประกอบแนบท้าย ${photos.length} รูป)</span>` : ''}</div>
+            <div class="font-bold mb-1">หมายเหตุ : ${remarkHints.length > 0 ? `<span class="font-normal text-[9.5px] text-slate-600">(แนบท้าย: ${remarkHints.join(', ')})</span>` : ''}</div>
             <div class="whitespace-pre-line text-[10px] min-h-[72px]">${esc(pr.remarks || '-')}</div>
           </td>
         </tr>
       </table>
     </div>
     ${photoSectionHtml}
+    ${filesSectionHtml}
   `;
 }

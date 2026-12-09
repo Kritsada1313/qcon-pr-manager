@@ -14,6 +14,8 @@ export function exportHistoryToExcel(prs) {
     return {
       'ลำดับ': idx + 1,
       'เลขที่ PR': pr.pr_no,
+      'สถานะลง SAP': (pr.sap_pr_no || '').trim() ? 'ลง SAP แล้ว' : 'ยังไม่ลง SAP',
+      'เลข PR SAP': pr.sap_pr_no || '',
       'เลขที่ PO': pr.po_no || '',
       'วันที่เปิด PR': formatThaiDate(pr.pr_date),
       'วันที่ต้องการ': formatThaiDate(pr.required_date),
@@ -50,6 +52,7 @@ export function exportHistoryToExcel(prs) {
     for (const item of pr.pr_items || []) {
       itemRows.push({
         'เลขที่ PR': pr.pr_no,
+        'เลข PR SAP': pr.sap_pr_no || '',
         'เลขที่ PO': pr.po_no || '',
         'วันที่เปิด PR': formatThaiDate(pr.pr_date),
         'ผู้เสนอซื้อ': pr.requester || '',
@@ -95,7 +98,7 @@ export function exportHistoryToExcel(prs) {
 
 export function exportHistoryToCSV(prs) {
   const headers = [
-    'PR No', 'PO No', 'วันที่เปิด PR', 'วันที่ต้องการ', 'สถานะ', 'สถานะอนุมัติ', 'อีเมลผู้อนุมัติ', 'วันเวลาที่อนุมัติ', 'ผู้เสนอซื้อ',
+    'PR No', 'สถานะลง SAP', 'เลข PR SAP', 'PO No', 'วันที่เปิด PR', 'วันที่ต้องการ', 'สถานะ', 'สถานะอนุมัติ', 'อีเมลผู้อนุมัติ', 'วันเวลาที่อนุมัติ', 'ผู้เสนอซื้อ',
     'หน่วยงาน', 'Purch Group', 'โรงงาน', 'พื้นที่', 'Job No',
     'ทรัพย์สิน/เครื่องจักร', 'วัตถุประสงค์', 'Cost Center', 'I/O No',
     'GL Account', 'ราคาตั้งต้น', 'ราคาท้ายสุด/จ่ายจริง', 'ส่วนต่าง', 'วันรับจริง'
@@ -109,6 +112,8 @@ export function exportHistoryToCSV(prs) {
     const diff = act !== '' ? Number(act) - est : '';
     return [
       pr.pr_no,
+      (pr.sap_pr_no || '').trim() ? 'ลง SAP แล้ว' : 'ยังไม่ลง SAP',
+      pr.sap_pr_no || '',
       pr.po_no || '',
       formatThaiDate(pr.pr_date),
       formatThaiDate(pr.required_date),
@@ -148,7 +153,7 @@ export function exportHistoryToCSV(prs) {
 export function exportSinglePRToExcel(pr) {
   const rows = [
     ['Rev.1 (2/05/66)', '', 'ใบเสนอซื้อ / ใบเสนอจ้าง', '', '', '', 'เลขที่ PR:', pr.pr_no, 'วันที่:', formatThaiDate(pr.pr_date)],
-    ['', '', '', '', '', '', 'เลขที่ PO:', pr.po_no || '-'],
+    ['', '', '', '', '', '', 'เลข PR SAP:', pr.sap_pr_no || '-', 'เลขที่ PO:', pr.po_no || '-'],
     ['หน่วยงาน:', pr.department || '', '', 'Purch Group:', pr.purch_group || '', '', 'Job No.:', pr.job_no || ''],
     ['ประเภท:', pr.category || '', '', 'โรงงาน / พื้นที่:', `${pr.plant || ''}${pr.area ? ' / ' + pr.area : ''}`, '', 'เครื่องจักร:', pr.asset_name || ''],
     ['MOC:', pr.need_moc ? `จำเป็น (${pr.moc_no || '-'})` : 'ไม่จำเป็น', '', 'วันที่ต้องการ:', formatThaiDate(pr.required_date)],

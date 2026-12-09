@@ -30,6 +30,7 @@ import {
   exportSinglePRToExcel
 } from './exportExcel.js';
 import { renderPrintSheetHTML } from './printTemplate.js';
+import { renderPdfUrlToImages } from './pdfRenderer.js';
 
 // ============================================================================
 // Application State
@@ -55,9 +56,11 @@ const state = {
   masterData: [],
   charts: {},
 
-  // Cache Signed URLs for supporting photos
+  // Cache Signed URLs & rendered PDF pages for print attachments
   signedUrlCache: {},
+  pdfPagesCache: {},
   photosLoading: false,
+  attachmentsLoading: false,
 
   // Dashboard filters
   dashFilter: {
@@ -75,9 +78,11 @@ const state = {
     plant: 'all',
     costCenter: 'all',
     status: 'all',
-    approval: 'all'
+    approval: 'all',
+    sapStatus: 'all'
   },
   inlinePoEditId: null,
+  inlineFocusField: 'po',
 
   // Form state
   form: null,
@@ -90,7 +95,9 @@ const state = {
   // Print tab
   printPrId: null,
   printOptions: {
+    printMode: 'with_attachments', // 'pr_only' | 'with_attachments'
     includePhotos: true,
+    includeFiles: true,
     photoCols: 2
   },
 
@@ -167,6 +174,78 @@ async function ensurePhotoUrlsLoaded(photos = []) {
   }
 }
 
+function isPdfAttachment(att) {
+  const mime = (att?.mime_type || '').toLowerCase();
+  const name = (att?.file_name || '').toLowerCase();
+  return mime.includes('pdf') || name.endsWith('.pdf');
+}
+
+async function ensurePrintAttachmentsReady(pr) {
+  if (!pr || state.printOptions.printMode !== 'with_attachments') return;
+
+  const photos = state.printOptions.includePhotos ? getPrPhotos(pr) : [];
+  const files = state.printOptions.includeFiles
+    ? getPrQuotations(pr).filter((a) => a.attachment_type === 'file')
+    : [];
+
+  const allTargets = [...photos, ...files];
+  if (allTargets.length === 0) return;
+
+  // Step 1: Fetch signed URLs for any missing photos or file attachments
+  const missingPaths = allTargets
+    .filter((a) => a.storage_path && !a._previewUrl && !state.signedUrlCache[a.storage_path])
+    .map((a) => a.storage_path);
+
+  let changed = false;
+  if (missingPaths.length > 0) {
+    state.attachmentsLoading = true;
+    renderApp();
+    try {
+      const map = await getSignedUrlsBatch(missingPaths);
+      Object.assign(state.signedUrlCache, map);
+      changed = true;
+    } catch (err) {
+      console.error('Failed to load signed attachment URLs:', err);
+    }
+  }
+
+  // Step 2: Render any attached PDFs to page images for crisp A4 printing
+  const pendingPdfs = files.filter(
+    (att) => isPdfAttachment(att) && att.storage_path && !state.pdfPagesCache[att.storage_path]
+  );
+
+  if (pendingPdfs.length > 0) {
+    state.attachmentsLoading = true;
+    renderApp();
+    for (const att of pendingPdfs) {
+      const url = state.signedUrlCache[att.storage_path];
+      if (!url) continue;
+      state.pdfPagesCache[att.storage_path] = { status: 'loading', pages: [], totalPages: 0 };
+      try {
+        const rendered = await renderPdfUrlToImages(url);
+        state.pdfPagesCache[att.storage_path] = {
+          status: 'done',
+          pages: rendered.pages,
+          totalPages: rendered.totalPages,
+          truncated: rendered.truncated
+        };
+      } catch (err) {
+        console.error('PDF render error:', err);
+        state.pdfPagesCache[att.storage_path] = {
+          status: 'error',
+          pages: [],
+          totalPages: 0,
+          error: err.message
+        };
+      }
+      changed = true;
+    }
+  }
+
+  state.attachmentsLoading = false;
+  if (changed) renderApp();
+}
+
 // ============================================================================
 // Toast & Form Factory Helpers
 // ============================================================================
@@ -204,6 +283,7 @@ function createEmptyForm() {
   const defaultRequester = getMasterList('requester')[0]?.code || '';
   return {
     pr_no: generateNextPrNo(state.prs),
+    sap_pr_no: '',
     po_no: '',
     pr_date: todayISO(),
     required_date: addDaysISO(todayISO(), 14),
@@ -280,7 +360,7 @@ async function loadAllData() {
     // Preload photo URLs if currently viewing Print or Detail Modal
     if (state.activeTab === 'print' && state.printPrId) {
       const pr = state.prs.find((p) => p.id === state.printPrId);
-      if (pr) ensurePhotoUrlsLoaded(getPrPhotos(pr));
+      if (pr) ensurePrintAttachmentsReady(pr);
     }
     if (state.detailPrId) {
       const pr = state.prs.find((p) => p.id === state.detailPrId);
@@ -563,6 +643,7 @@ function renderDashboardTab() {
                         </td>
                         <td class="py-2.5 px-3 whitespace-nowrap">
                           <div class="font-semibold text-blue-700">${esc(pr.pr_no)}</div>
+                          ${pr.sap_pr_no ? `<div class="text-[11px] font-mono text-teal-700 font-semibold">SAP: ${esc(pr.sap_pr_no)}</div>` : ''}
                           ${pr.po_no ? `<div class="text-[11px] font-mono text-indigo-600">PO: ${esc(pr.po_no)}</div>` : ''}
                         </td>
                         <td class="py-2.5 px-3">
@@ -1075,19 +1156,24 @@ function renderFormTab() {
             `}
         </div>
 
-        <!-- Row 8: Approver, PO No. (Optional) & Remarks -->
-        <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+        <!-- Row 8: Approver, PR SAP No., PO No. (Optional) & Remarks -->
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div>
             <label class="block text-xs font-bold text-slate-700 mb-1">ผู้จัดการฝ่าย / ผู้อนุมัติ</label>
             <input type="text" data-field="approver" value="${esc(f.approver)}" placeholder="ชื่อผู้อนุมัติ (ระบุหรือเว้นว่าง)"
               class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
           </div>
           <div>
+            <label class="block text-xs font-bold text-slate-700 mb-1">เลข PR SAP (ถ้าเปิดใน SAP แล้ว)</label>
+            <input type="text" data-field="sap_pr_no" value="${esc(f.sap_pr_no || '')}" placeholder="กรอกทีหลังในหน้าประวัติได้"
+              class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-mono" />
+          </div>
+          <div>
             <label class="block text-xs font-bold text-slate-700 mb-1">เลขที่ PO (ถ้ามีแล้ว)</label>
             <input type="text" data-field="po_no" value="${esc(f.po_no || '')}" placeholder="กรอกทีหลังในหน้าประวัติได้"
               class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-mono" />
           </div>
-          <div class="md:col-span-2">
+          <div class="md:col-span-3">
             <label class="block text-xs font-bold text-slate-700 mb-1">หมายเหตุ (เช่น ชื่อ Vendor, เลขที่ใบเสนอราคา, เงื่อนไขยืนราคา)</label>
             <textarea data-field="remarks" rows="2" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm ${state.aiSummary ? 'ai-highlight' : ''}">${esc(f.remarks)}</textarea>
           </div>
@@ -1107,7 +1193,7 @@ function renderFormTab() {
 // History Tab (with Inline PO No. & Final Price editing!)
 // ============================================================================
 function getFilteredHistoryPrs() {
-  const { search, requester, plant, costCenter, status, approval } = state.histFilter;
+  const { search, requester, plant, costCenter, status, approval, sapStatus } = state.histFilter;
   const q = search.trim().toLowerCase();
 
   return state.prs.filter((pr) => {
@@ -1119,10 +1205,13 @@ function getFilteredHistoryPrs() {
     if (status === 'overdue' && !isOverdue(pr)) return false;
     if (approval === 'approved' && !isApproved(pr)) return false;
     if (approval === 'pending' && isApproved(pr)) return false;
+    const hasSap = Boolean((pr.sap_pr_no || '').trim());
+    if (sapStatus === 'entered' && !hasSap) return false;
+    if (sapStatus === 'not_entered' && hasSap) return false;
 
     if (q) {
       const hay = [
-        pr.pr_no, pr.po_no, pr.job_no, pr.plant, pr.area, pr.asset_name,
+        pr.pr_no, pr.sap_pr_no, pr.po_no, pr.job_no, pr.plant, pr.area, pr.asset_name,
         pr.objective, pr.cost_center, pr.io_no, pr.requester, pr.remarks,
         pr.approved_by_email, pr.approved_by_name,
         ...(pr.pr_items || []).map((i) => `${i.description} ${i.specification} ${i.part_no}`)
@@ -1135,6 +1224,7 @@ function getFilteredHistoryPrs() {
 
 function renderHistoryTab() {
   const list = getFilteredHistoryPrs();
+  const sapEnteredCount = list.filter((p) => Boolean((p.sap_pr_no || '').trim())).length;
   const requesters = Array.from(new Set([...getMasterList('requester', false).map((m) => m.code), ...state.prs.map((p) => p.requester).filter(Boolean)]));
   const plants = Array.from(new Set([...getMasterList('plant', false).map((m) => m.code), ...state.prs.map((p) => p.plant).filter(Boolean)]));
   const ccs = Array.from(new Set([...getMasterList('cost_center', false).map((m) => m.code), ...state.prs.map((p) => p.cost_center).filter(Boolean)]));
@@ -1158,9 +1248,14 @@ function renderHistoryTab() {
       <div class="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 class="text-base font-bold text-slate-900">ประวัติใบ PR ทั้งหมด (${list.length} รายการ)</h2>
-            <p class="text-xs text-slate-500">
-              คลิกช่อง <strong>เลขที่ PO / ราคาท้ายสุด</strong> เพื่อแก้ไขด่วน • ปุ่ม <strong>อนุมัติ</strong> จำกัดสิทธิ์เฉพาะอีเมลผู้อนุมัติที่กำหนดใน Settings
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="text-base font-bold text-slate-900">ประวัติใบ PR ทั้งหมด (${list.length} รายการ)</h2>
+              <span class="px-2.5 py-0.5 rounded-full bg-teal-50 border border-teal-200 text-teal-800 text-xs font-bold">
+                ลง SAP แล้ว ${sapEnteredCount} / ${list.length} ใบ
+              </span>
+            </div>
+            <p class="text-xs text-slate-500 mt-0.5">
+              คลิกช่อง <strong>เลข PR SAP / เลขที่ PO / ราคาท้ายสุด</strong> เพื่อกรอกหรือแก้ไขด่วนในตารางได้เลย
               ${canApprove ? `<span class="ml-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-bold">✓ บัญชีของคุณมีสิทธิ์อนุมัติ</span>` : ''}
             </p>
           </div>
@@ -1174,28 +1269,33 @@ function renderHistoryTab() {
           </div>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2">
           <input type="text" id="hist-search" value="${esc(state.histFilter.search)}"
-            placeholder="🔍 ค้นหา PR, PO, รายการ, อีเมลผู้อนุมัติ..."
+            placeholder="🔍 ค้นหา PR, PR SAP, PO, รายการ..."
             class="px-3 py-2 rounded-xl border border-slate-300 text-sm" />
-          <select id="hist-requester" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+          <select id="hist-requester" class="px-2.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
             <option value="all">ผู้เปิด PR ทั้งหมด</option>
             ${requesters.map((r) => `<option value="${esc(r)}" ${state.histFilter.requester === r ? 'selected' : ''}>${esc(r)}</option>`).join('')}
           </select>
-          <select id="hist-plant" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+          <select id="hist-plant" class="px-2.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
             <option value="all">โรงงานทั้งหมด</option>
             ${plants.map((p) => `<option value="${esc(p)}" ${state.histFilter.plant === p ? 'selected' : ''}>${esc(p)}</option>`).join('')}
           </select>
-          <select id="hist-cc" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+          <select id="hist-cc" class="px-2.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
             <option value="all">Cost Center ทั้งหมด</option>
             ${ccs.map((c) => `<option value="${esc(c)}" ${state.histFilter.costCenter === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
           </select>
-          <select id="hist-approval" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+          <select id="hist-sap" class="px-2.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+            <option value="all" ${state.histFilter.sapStatus === 'all' ? 'selected' : ''}>ทุกสถานะ SAP</option>
+            <option value="not_entered" ${state.histFilter.sapStatus === 'not_entered' ? 'selected' : ''}>⏳ ยังไม่ลง SAP</option>
+            <option value="entered" ${state.histFilter.sapStatus === 'entered' ? 'selected' : ''}>✓ ลง SAP แล้ว</option>
+          </select>
+          <select id="hist-approval" class="px-2.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
             <option value="all" ${state.histFilter.approval === 'all' ? 'selected' : ''}>ทุกสถานะอนุมัติ</option>
             <option value="pending" ${state.histFilter.approval === 'pending' ? 'selected' : ''}>⏳ รออนุมัติ</option>
             <option value="approved" ${state.histFilter.approval === 'approved' ? 'selected' : ''}>✓ อนุมัติแล้ว</option>
           </select>
-          <select id="hist-status" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">
+          <select id="hist-status" class="px-2.5 py-2 rounded-xl border border-slate-300 text-sm bg-white">
             <option value="all" ${state.histFilter.status === 'all' ? 'selected' : ''}>ทุกสถานะรับของ</option>
             <option value="open" ${state.histFilter.status === 'open' ? 'selected' : ''}>รอรับของ/งาน</option>
             <option value="overdue" ${state.histFilter.status === 'overdue' ? 'selected' : ''}>เลยกำหนดรับของ</option>
@@ -1210,6 +1310,7 @@ function renderHistoryTab() {
             <thead class="bg-slate-50 text-slate-600 text-xs uppercase border-b">
               <tr>
                 <th class="py-3 px-3">เลขที่ PR / วันที่</th>
+                <th class="py-3 px-3">เลข PR SAP</th>
                 <th class="py-3 px-3">การอนุมัติ / อีเมลผู้อนุมัติ</th>
                 <th class="py-3 px-3">เลขที่ PO</th>
                 <th class="py-3 px-3">โรงงาน / เครื่องจักร</th>
@@ -1224,7 +1325,7 @@ function renderHistoryTab() {
             </thead>
             <tbody class="divide-y divide-slate-100">
               ${list.length === 0
-                ? `<tr><td colspan="11" class="py-12 text-center text-slate-400">ไม่พบข้อมูลที่ตรงกับเงื่อนไข</td></tr>`
+                ? `<tr><td colspan="12" class="py-12 text-center text-slate-400">ไม่พบข้อมูลที่ตรงกับเงื่อนไข</td></tr>`
                 : list.map((pr) => {
                     const late = isOverdue(pr);
                     const approved = isApproved(pr);
@@ -1242,6 +1343,26 @@ function renderHistoryTab() {
                             ${quoteCount ? ` • 📎${quoteCount}` : ''}
                             ${photoCount ? ` • 🖼${photoCount}` : ''}
                           </div>
+                        </td>
+
+                        <!-- PR SAP No. Column (Track SAP Entry — Inline Editable) -->
+                        <td class="py-3 px-3 whitespace-nowrap" onclick="event.stopPropagation()">
+                          ${isInlineEdit
+                            ? `<input type="text" id="inline-sap-pr-input" value="${esc(pr.sap_pr_no || '')}" placeholder="เช่น 1000456789"
+                                class="w-32 px-2 py-1.5 rounded-lg border-2 border-teal-500 bg-white text-xs font-mono font-bold focus:outline-none" />`
+                            : (pr.sap_pr_no || '').trim()
+                              ? `
+                                <button type="button" data-inline-po-edit="${pr.id}" data-focus-field="sap"
+                                  class="px-2 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 font-mono text-xs font-bold border border-teal-200 inline-flex items-center gap-1"
+                                  title="ลงระบบ SAP แล้ว — คลิกเพื่อแก้ไขเลข PR SAP / PO / ราคาท้ายสุด">
+                                  <span>✓</span><span>${esc(pr.sap_pr_no)}</span>
+                                </button>`
+                              : `
+                                <button type="button" data-inline-po-edit="${pr.id}" data-focus-field="sap"
+                                  class="px-2 py-1 rounded-lg border border-dashed border-amber-300 bg-amber-50/50 hover:border-teal-500 hover:text-teal-700 text-amber-700 text-[11px] font-semibold"
+                                  title="ยังไม่ลง SAP — คลิกเพื่อใส่เลข PR SAP">
+                                  + ใส่ PR SAP
+                                </button>`}
                         </td>
 
                         <!-- Approval Column (Restricted to authorized approver emails + displays approver email) -->
@@ -1275,8 +1396,8 @@ function renderHistoryTab() {
                             ? `<input type="text" id="inline-po-input" value="${esc(pr.po_no || '')}" placeholder="เช่น 4500123456"
                                 class="w-32 px-2 py-1.5 rounded-lg border-2 border-indigo-400 bg-white text-xs font-mono font-bold focus:outline-none" />`
                             : pr.po_no
-                              ? `<button type="button" data-inline-po-edit="${pr.id}" class="px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-mono text-xs font-bold border border-indigo-200" title="คลิกเพื่อแก้ไขเลข PO / ราคาท้ายสุด">${esc(pr.po_no)}</button>`
-                              : `<button type="button" data-inline-po-edit="${pr.id}" class="px-2 py-1 rounded-lg border border-dashed border-slate-300 hover:border-indigo-400 hover:text-indigo-600 text-slate-400 text-[11px]" title="คลิกเพื่อใส่เลข PO และราคาท้ายสุด">+ ใส่ PO</button>`}
+                              ? `<button type="button" data-inline-po-edit="${pr.id}" data-focus-field="po" class="px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-mono text-xs font-bold border border-indigo-200" title="คลิกเพื่อแก้ไขเลข PO / ราคาท้ายสุด">${esc(pr.po_no)}</button>`
+                              : `<button type="button" data-inline-po-edit="${pr.id}" data-focus-field="po" class="px-2 py-1 rounded-lg border border-dashed border-slate-300 hover:border-indigo-400 hover:text-indigo-600 text-slate-400 text-[11px]" title="คลิกเพื่อใส่เลข PO และราคาท้ายสุด">+ ใส่ PO</button>`}
                         </td>
 
                         <td class="py-3 px-3">
@@ -1315,7 +1436,7 @@ function renderHistoryTab() {
                                 </div>
                               </div>`
                             : `
-                              <div class="cursor-pointer group" data-inline-po-edit="${pr.id}" title="คลิกเพื่อแก้ไขราคาท้ายสุด / เลข PO">
+                              <div class="cursor-pointer group" data-inline-po-edit="${pr.id}" data-focus-field="cost" title="คลิกเพื่อแก้ไขเลข PR SAP / เลข PO / ราคาท้ายสุด">
                                 ${hasAct
                                   ? `
                                     <div class="font-mono font-bold text-emerald-700 group-hover:underline">฿${formatMoney(pr.actual_cost)}</div>
@@ -1333,7 +1454,7 @@ function renderHistoryTab() {
                         <td class="py-3 px-3 text-center whitespace-nowrap" onclick="event.stopPropagation()">
                           <div class="inline-flex items-center gap-1">
                             <button data-open-detail="${pr.id}" class="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs" title="ดูรายละเอียด">👁</button>
-                            <button data-inline-po-edit="${pr.id}" class="px-2 py-1 rounded-lg bg-indigo-100 hover:bg-indigo-200 text-indigo-800 text-xs font-semibold" title="ใส่/แก้ เลข PO และราคาท้ายสุด">PO/ราคา</button>
+                            <button data-inline-po-edit="${pr.id}" data-focus-field="sap" class="px-2 py-1 rounded-lg bg-indigo-100 hover:bg-indigo-200 text-indigo-800 text-xs font-semibold" title="ใส่/แก้ เลข PR SAP, เลข PO และราคาท้ายสุด">SAP/PO</button>
                             <button data-duplicate-pr="${pr.id}" class="px-2 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-800 text-xs font-semibold" title="คัดลอกเปิดใบใหม่">คัดลอก</button>
                             <button data-open-close="${pr.id}" class="px-2 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-800 text-xs font-semibold" title="ปิดงาน/วันรับจริง">${pr.status === 'closed' ? 'แก้ปิดงาน' : 'ปิดงาน'}</button>
                             <button data-print-pr="${pr.id}" class="px-2 py-1 rounded-lg bg-blue-100 hover:bg-blue-200 text-blue-700 text-xs" title="พิมพ์ A4">🖨</button>
@@ -1356,45 +1477,82 @@ function renderPrintTab() {
   const pr = state.prs.find((p) => p.id === state.printPrId) || state.prs[0] || null;
   if (pr && !state.printPrId) state.printPrId = pr.id;
   const photos = pr ? getPrPhotos(pr) : [];
+  const quotes = pr ? getPrQuotations(pr) : [];
+  const totalAttachments = photos.length + quotes.length;
+  const mode = state.printOptions.printMode;
+  const isBusy = state.photosLoading || state.attachmentsLoading;
 
   return `
     <div class="space-y-4">
-      <div class="no-print bg-white rounded-2xl border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
-        <div class="flex items-center gap-2.5 flex-wrap">
-          <label class="text-sm font-bold text-slate-700">เลือกใบ PR:</label>
-          <select id="print-pr-select" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white min-w-[260px]">
-            ${state.prs.map((p) => `<option value="${p.id}" ${pr?.id === p.id ? 'selected' : ''}>${esc(p.pr_no)} ${p.po_no ? `(PO: ${esc(p.po_no)})` : ''} — ${esc(p.plant || '')} ${esc(p.objective || p.pr_items?.[0]?.description || '')}</option>`).join('')}
-          </select>
+      <div class="no-print bg-white rounded-2xl border border-slate-200 p-4 space-y-3 shadow-sm">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5 flex-wrap">
+            <label class="text-sm font-bold text-slate-700">เลือกใบ PR:</label>
+            <select id="print-pr-select" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white min-w-[260px]">
+              ${state.prs.map((p) => `<option value="${p.id}" ${pr?.id === p.id ? 'selected' : ''}>${esc(p.pr_no)} ${p.sap_pr_no ? `[SAP:${esc(p.sap_pr_no)}]` : ''} ${p.po_no ? `(PO:${esc(p.po_no)})` : ''} — ${esc(p.plant || '')} ${esc(p.objective || p.pr_items?.[0]?.description || '')}</option>`).join('')}
+            </select>
+          </div>
 
-          ${photos.length > 0 ? `
-            <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-50 border border-sky-200 text-xs font-bold text-sky-800 cursor-pointer">
-              <input type="checkbox" id="print-include-photos" ${state.printOptions.includePhotos ? 'checked' : ''} class="rounded" />
-              🖼️ พิมพ์ Section ภาพประกอบ (${photos.length} รูป)
-            </label>
-            ${state.printOptions.includePhotos ? `
-              <select id="print-photo-cols" class="px-2.5 py-1.5 rounded-xl border border-slate-300 text-xs bg-white font-semibold">
-                <option value="2" ${state.printOptions.photoCols === 2 ? 'selected' : ''}>2 รูป/แถว (ใหญ่ชัด)</option>
-                <option value="3" ${state.printOptions.photoCols === 3 ? 'selected' : ''}>3 รูป/แถว (ประหยัดหน้า)</option>
-              </select>
-            ` : ''}
-          ` : `<span class="text-xs text-slate-400">ใบนี้ยังไม่มีภาพประกอบ (เพิ่มได้ในหน้าแก้ไขหรือรายละเอียด)</span>`}
+          ${pr ? `
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="btn-do-print" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm ${isBusy ? 'opacity-70' : ''}">
+                ${isBusy ? '⏳ กำลังเตรียมไฟล์แนบ...' : mode === 'pr_only' ? '🖨 พิมพ์เฉพาะใบ PR (A4)' : '🖨 พิมพ์รวมไฟล์แนบ (A4)'}
+              </button>
+              <button id="btn-export-single-xlsx" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm">📊 ดาวน์โหลด Excel ใบนี้</button>
+              <button data-duplicate-pr="${pr.id}" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-sm">📋 คัดลอกเปิดใบใหม่</button>
+            </div>
+          ` : ''}
         </div>
 
-        ${pr ? `
-          <div class="flex flex-wrap items-center gap-2">
-            <button id="btn-do-print" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm">
-              ${state.photosLoading ? '⏳ กำลังโหลดรูป...' : '🖨 พิมพ์ / บันทึก PDF (A4)'}
+        <!-- Print Mode Switcher: Print PR Only vs Print with Attachments -->
+        <div class="flex flex-wrap items-center gap-2.5 pt-2.5 border-t border-slate-100">
+          <span class="text-xs font-bold text-slate-600">รูปแบบการพิมพ์:</span>
+          <div class="inline-flex rounded-xl border border-slate-200 p-0.5 bg-slate-100 text-xs">
+            <button type="button" data-print-mode="pr_only"
+              class="px-3.5 py-1.5 rounded-lg font-bold transition ${mode === 'pr_only' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+              📄 พิมพ์เฉพาะใบ PR
             </button>
-            <button id="btn-export-single-xlsx" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm">📊 ดาวน์โหลด Excel ใบนี้</button>
-            <button data-duplicate-pr="${pr.id}" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-sm">📋 คัดลอกเปิดใบใหม่</button>
+            <button type="button" data-print-mode="with_attachments"
+              class="px-3.5 py-1.5 rounded-lg font-bold transition ${mode === 'with_attachments' ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+              📚 พิมพ์รวมไฟล์แนบ (${totalAttachments})
+            </button>
           </div>
-        ` : ''}
+
+          ${mode === 'with_attachments' ? `
+            <div class="flex flex-wrap items-center gap-2 ml-1">
+              ${photos.length > 0 ? `
+                <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-50 border border-sky-200 text-xs font-bold text-sky-800 cursor-pointer">
+                  <input type="checkbox" id="print-include-photos" ${state.printOptions.includePhotos ? 'checked' : ''} class="rounded" />
+                  🖼️ ภาพประกอบ (${photos.length})
+                </label>
+                ${state.printOptions.includePhotos ? `
+                  <select id="print-photo-cols" class="px-2.5 py-1.5 rounded-xl border border-slate-300 text-xs bg-white font-semibold">
+                    <option value="2" ${state.printOptions.photoCols === 2 ? 'selected' : ''}>2 รูป/แถว</option>
+                    <option value="3" ${state.printOptions.photoCols === 3 ? 'selected' : ''}>3 รูป/แถว</option>
+                  </select>
+                ` : ''}
+              ` : ''}
+
+              ${quotes.length > 0 ? `
+                <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-50 border border-violet-200 text-xs font-bold text-violet-800 cursor-pointer">
+                  <input type="checkbox" id="print-include-files" ${state.printOptions.includeFiles ? 'checked' : ''} class="rounded" />
+                  📎 ใบเสนอราคา/ไฟล์แนบ (${quotes.length})
+                </label>
+              ` : ''}
+
+              ${totalAttachments === 0 ? `<span class="text-xs text-slate-400">ใบนี้ยังไม่มีภาพประกอบหรือไฟล์แนบ</span>` : ''}
+            </div>
+          ` : `<span class="text-xs text-slate-500">แสดงเฉพาะหน้าแบบฟอร์ม PR 1 หน้า (ไม่รวมภาพประกอบและไฟล์แนบ)</span>`}
+        </div>
       </div>
 
       <div class="overflow-x-auto pb-8 print-reset-container">
         ${renderPrintSheetHTML(pr, state.masterData, {
           signedUrls: state.signedUrlCache,
+          pdfPagesCache: state.pdfPagesCache,
+          printMode: mode,
           includePhotos: state.printOptions.includePhotos,
+          includeFiles: state.printOptions.includeFiles,
           photoCols: state.printOptions.photoCols
         })}
       </div>
@@ -1548,6 +1706,9 @@ function renderDetailModal() {
           <div>
             <div class="flex items-center gap-2 flex-wrap">
               <h3 class="text-lg font-bold text-slate-900">${esc(pr.pr_no)}</h3>
+              ${(pr.sap_pr_no || '').trim()
+                ? `<span class="px-2.5 py-0.5 rounded-full text-xs font-mono font-bold bg-teal-100 text-teal-800">✓ PR SAP: ${esc(pr.sap_pr_no)}</span>`
+                : `<span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-50 border border-amber-200 text-amber-700">ยังไม่ลง SAP</span>`}
               ${pr.po_no ? `<span class="px-2.5 py-0.5 rounded-full text-xs font-mono font-bold bg-indigo-100 text-indigo-800">PO: ${esc(pr.po_no)}</span>` : ''}
               <span class="px-2.5 py-0.5 rounded-full text-xs font-bold ${approved ? 'bg-blue-100 text-blue-800' : 'bg-slate-200 text-slate-700'}">
                 ${approved ? '✓ อนุมัติแล้ว' : '⏳ รออนุมัติ'}
@@ -1641,11 +1802,12 @@ function renderDetailModal() {
             </div>
           </div>
 
-          ${(pr.status === 'closed' || hasAct || pr.po_no) ? `
+          ${(pr.status === 'closed' || hasAct || pr.po_no || pr.sap_pr_no) ? `
             <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-4 text-xs space-y-1">
-              <div class="font-bold text-emerald-800 text-sm">ข้อมูล PO / ราคาท้ายสุด / การปิดงาน</div>
-              <div class="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-1">
-                <div>เลขที่ PO: <span class="font-bold font-mono">${esc(pr.po_no || '-')}</span></div>
+              <div class="font-bold text-emerald-800 text-sm">ข้อมูล PR SAP / PO / ราคาท้ายสุด / การปิดงาน</div>
+              <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
+                <div>เลข PR SAP: <span class="font-bold font-mono text-teal-800">${esc(pr.sap_pr_no || '-')}</span></div>
+                <div>เลขที่ PO: <span class="font-bold font-mono text-indigo-800">${esc(pr.po_no || '-')}</span></div>
                 <div>วันรับงานจริง: <span class="font-bold">${pr.actual_receive_date ? formatThaiDate(pr.actual_receive_date) : '-'}</span></div>
                 <div>ราคาท้ายสุด/จ่ายจริง: <span class="font-bold font-mono">${hasAct ? `฿${formatMoney(pr.actual_cost)}` : '-'}</span></div>
                 <div>ส่วนต่างงบ: <span class="font-bold font-mono ${diff !== null ? (diff > 0 ? 'text-rose-600' : 'text-emerald-700') : ''}">${diff !== null ? `${diff > 0 ? '+' : ''}฿${formatMoney(diff)}` : '-'}</span></div>
@@ -1763,10 +1925,17 @@ function renderCloseModal() {
           <button id="btn-cancel-close" class="text-slate-500 hover:text-slate-800 font-bold">✕</button>
         </div>
         <form id="close-job-form" class="p-5 space-y-4">
-          <div>
-            <label class="block text-xs font-bold text-slate-700 mb-1">เลขที่ PO (Purchase Order)</label>
-            <input type="text" id="close-po-no" value="${esc(pr.po_no || '')}" placeholder="เช่น 4500123456"
-              class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-mono font-bold" />
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">เลข PR SAP</label>
+              <input type="text" id="close-sap-pr-no" value="${esc(pr.sap_pr_no || '')}" placeholder="เช่น 1000456789"
+                class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-mono font-bold" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">เลขที่ PO</label>
+              <input type="text" id="close-po-no" value="${esc(pr.po_no || '')}" placeholder="เช่น 4500123456"
+                class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-mono font-bold" />
+            </div>
           </div>
           <div>
             <label class="block text-xs font-bold text-slate-700 mb-1">วันที่รับของ / ปิดงานจริง *</label>
@@ -1948,7 +2117,7 @@ function bindGlobalEvents() {
       renderApp();
       if (state.activeTab === 'print' && state.printPrId) {
         const pr = state.prs.find((p) => p.id === state.printPrId);
-        if (pr) ensurePhotoUrlsLoaded(getPrPhotos(pr));
+        if (pr) ensurePrintAttachmentsReady(pr);
       } else if (state.activeTab === 'form' && state.form?.photos?.length) {
         ensurePhotoUrlsLoaded(state.form.photos);
       }
@@ -1997,6 +2166,7 @@ function bindGlobalEvents() {
   document.getElementById('hist-requester')?.addEventListener('change', (e) => { state.histFilter.requester = e.target.value; renderApp(); });
   document.getElementById('hist-plant')?.addEventListener('change', (e) => { state.histFilter.plant = e.target.value; renderApp(); });
   document.getElementById('hist-cc')?.addEventListener('change', (e) => { state.histFilter.costCenter = e.target.value; renderApp(); });
+  document.getElementById('hist-sap')?.addEventListener('change', (e) => { state.histFilter.sapStatus = e.target.value; renderApp(); });
   document.getElementById('hist-approval')?.addEventListener('change', (e) => { state.histFilter.approval = e.target.value; renderApp(); });
   document.getElementById('hist-status')?.addEventListener('change', (e) => { state.histFilter.status = e.target.value; renderApp(); });
   document.getElementById('btn-goto-approver-settings')?.addEventListener('click', () => {
@@ -2020,13 +2190,19 @@ function bindGlobalEvents() {
     showToast('ส่งออกไฟล์ CSV เรียบร้อยแล้ว', 'success');
   });
 
-  // History Inline PO & Final Price editing
+  // History Inline PR SAP, PO & Final Price editing
   document.querySelectorAll('[data-inline-po-edit]').forEach((el) => {
     el.addEventListener('click', () => {
       state.inlinePoEditId = el.dataset.inlinePoEdit;
+      state.inlineFocusField = el.dataset.focusField || 'sap';
       renderApp();
-      const poInp = document.getElementById('inline-po-input');
-      if (poInp) poInp.focus();
+      const targetId = state.inlineFocusField === 'sap'
+        ? 'inline-sap-pr-input'
+        : state.inlineFocusField === 'cost'
+          ? 'inline-final-cost-input'
+          : 'inline-po-input';
+      const inp = document.getElementById(targetId);
+      if (inp) inp.focus();
     });
   });
 
@@ -2036,6 +2212,7 @@ function bindGlobalEvents() {
   });
 
   const saveInlinePoHandler = async (prId) => {
+    const sapPrVal = (document.getElementById('inline-sap-pr-input')?.value || '').trim();
     const poVal = (document.getElementById('inline-po-input')?.value || '').trim();
     const costRaw = (document.getElementById('inline-final-cost-input')?.value || '').trim();
     const actualCost = costRaw === '' ? null : Number(costRaw);
@@ -2047,15 +2224,15 @@ function bindGlobalEvents() {
 
     const { error } = await supabase
       .from('purchase_requests')
-      .update({ po_no: poVal, actual_cost: actualCost })
+      .update({ sap_pr_no: sapPrVal, po_no: poVal, actual_cost: actualCost })
       .eq('id', prId);
 
     if (error) {
-      showToast(`บันทึกเลข PO / ราคาท้ายสุดไม่สำเร็จ: ${error.message}`, 'error');
+      showToast(`บันทึกเลข PR SAP / PO / ราคาท้ายสุดไม่สำเร็จ: ${error.message}`, 'error');
       return;
     }
     state.inlinePoEditId = null;
-    showToast('อัปเดตเลข PO และราคาท้ายสุดเรียบร้อยแล้ว', 'success');
+    showToast('อัปเดตเลข PR SAP, PO และราคาท้ายสุดเรียบร้อยแล้ว', 'success');
     await loadAllData();
   };
 
@@ -2063,7 +2240,7 @@ function bindGlobalEvents() {
     btn.addEventListener('click', () => saveInlinePoHandler(btn.dataset.saveInlinePo));
   });
 
-  ['inline-po-input', 'inline-final-cost-input'].forEach((id) => {
+  ['inline-sap-pr-input', 'inline-po-input', 'inline-final-cost-input'].forEach((id) => {
     document.getElementById(id)?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && state.inlinePoEditId) {
         e.preventDefault();
@@ -2080,11 +2257,29 @@ function bindGlobalEvents() {
     state.printPrId = e.target.value;
     renderApp();
     const pr = state.prs.find((p) => p.id === state.printPrId);
-    if (pr) ensurePhotoUrlsLoaded(getPrPhotos(pr));
+    if (pr) ensurePrintAttachmentsReady(pr);
+  });
+  document.querySelectorAll('[data-print-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.printOptions.printMode = btn.dataset.printMode;
+      renderApp();
+      const pr = state.prs.find((p) => p.id === state.printPrId);
+      if (pr && state.printOptions.printMode === 'with_attachments') {
+        ensurePrintAttachmentsReady(pr);
+      }
+    });
   });
   document.getElementById('print-include-photos')?.addEventListener('change', (e) => {
     state.printOptions.includePhotos = e.target.checked;
     renderApp();
+    const pr = state.prs.find((p) => p.id === state.printPrId);
+    if (pr && e.target.checked) ensurePrintAttachmentsReady(pr);
+  });
+  document.getElementById('print-include-files')?.addEventListener('change', (e) => {
+    state.printOptions.includeFiles = e.target.checked;
+    renderApp();
+    const pr = state.prs.find((p) => p.id === state.printPrId);
+    if (pr && e.target.checked) ensurePrintAttachmentsReady(pr);
   });
   document.getElementById('print-photo-cols')?.addEventListener('change', (e) => {
     state.printOptions.photoCols = Number(e.target.value) || 2;
@@ -2092,8 +2287,8 @@ function bindGlobalEvents() {
   });
   document.getElementById('btn-do-print')?.addEventListener('click', async () => {
     const pr = state.prs.find((p) => p.id === state.printPrId);
-    if (pr && state.printOptions.includePhotos) {
-      await ensurePhotoUrlsLoaded(getPrPhotos(pr));
+    if (pr && state.printOptions.printMode === 'with_attachments') {
+      await ensurePrintAttachmentsReady(pr);
     }
     window.print();
   });
@@ -2124,7 +2319,7 @@ function bindGlobalEvents() {
       state.activeTab = 'print';
       renderApp();
       const pr = state.prs.find((p) => p.id === state.printPrId);
-      if (pr) ensurePhotoUrlsLoaded(getPrPhotos(pr));
+      if (pr) ensurePrintAttachmentsReady(pr);
     });
   });
   document.querySelectorAll('[data-duplicate-pr]').forEach((el) => {
@@ -2460,6 +2655,7 @@ async function handleSavePR() {
 
   const payload = {
     pr_no: f.pr_no.trim(),
+    sap_pr_no: (f.sap_pr_no || '').trim(),
     po_no: (f.po_no || '').trim(),
     pr_date: f.pr_date || todayISO(),
     required_date: f.required_date || null,
@@ -2613,6 +2809,7 @@ function startDuplicatePR(prId) {
   state.detailPrId = null;
   state.form = {
     pr_no: generateNextPrNo(state.prs),
+    sap_pr_no: '',
     po_no: '',
     pr_date: todayISO(),
     required_date: addDaysISO(todayISO(), 14),
@@ -2661,6 +2858,7 @@ function startEditPR(prId) {
   const quotes = getPrQuotations(src).map((a) => ({ ...a }));
   state.form = {
     pr_no: src.pr_no,
+    sap_pr_no: src.sap_pr_no || '',
     po_no: src.po_no || '',
     pr_date: src.pr_date || todayISO(),
     required_date: src.required_date || '',
@@ -2903,6 +3101,7 @@ function bindModalEvents() {
   document.getElementById('close-job-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const prId = state.closePrId;
+    const sapPrNo = (document.getElementById('close-sap-pr-no')?.value || '').trim();
     const poNo = (document.getElementById('close-po-no')?.value || '').trim();
     const actualDate = document.getElementById('close-actual-date').value;
     const actualCost = Number(document.getElementById('close-actual-cost').value) || 0;
@@ -2912,6 +3111,7 @@ function bindModalEvents() {
       .from('purchase_requests')
       .update({
         status: 'closed',
+        sap_pr_no: sapPrNo,
         po_no: poNo,
         actual_receive_date: actualDate,
         actual_cost: actualCost,
